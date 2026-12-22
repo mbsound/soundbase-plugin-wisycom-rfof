@@ -1,0 +1,2497 @@
+{
+  "manifestVersion": 1,
+  "id": "wisycom-rfof",
+  "name": "Wisycom RFoF",
+  "version": "0.1.0",
+  "license": "MIT",
+  "platforms": [
+    "darwin-arm64",
+    "darwin-x64",
+    "win32-x64"
+  ],
+  "repository": "https://github.com/mbsound/soundbase-plugin-wisycom-rfof",
+  "maintainers": [
+    {
+      "name": "Matt Bell",
+      "email": "matt@mbsound.org"
+    }
+  ],
+  "contract": {
+    "core": "1.5",
+    "modules": {
+      "ChannelMonitoring": "1.2",
+      "PropertyControl": "1.1"
+    }
+  },
+  "runtime": {
+    "type": "node",
+    "entrypoint": "main.js"
+  },
+  "deployment": [
+    "managed"
+  ],
+  "template": {
+    "name": "soundbase-plugin-template",
+    "version": "1.0.22"
+  },
+  "products": [
+    {
+      "deviceTypeId": "plugin:wisycom-rfof/matf",
+      "manufacturer": {
+        "id": "wisycom",
+        "name": "Wisycom"
+      },
+      "model": {
+        "id": "matf",
+        "name": "MATF",
+        "displayName": "MATF"
+      },
+      "family": {
+        "id": "wisycom-matf",
+        "name": "Wisycom MATF fiber matrix"
+      },
+      "capabilities": {
+        "deviceProperties": true,
+        "name": true,
+        "meters": true
+      },
+      "traits": {
+        "isRackDevice": true,
+        "channelCount": 10
+      },
+      "channelName": {
+        "maxLength": 12,
+        "allowsSpaces": true,
+        "allowedChars": "^[\\x20-\\x7E]*$"
+      },
+      "layout": {
+        "channel": [
+          {
+            "type": "meter",
+            "bind": "meters.outA",
+            "metric": "AUDIO_LEVEL",
+            "label": "A",
+            "scale": {
+              "min": 0,
+              "max": 3,
+              "steps": 3
+            },
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.bars",
+              "equals": "AB"
+            }
+          },
+          {
+            "type": "meter",
+            "bind": "meters.outB",
+            "metric": "AUDIO_LEVEL",
+            "label": "B",
+            "scale": {
+              "min": 0,
+              "max": 3,
+              "steps": 3
+            },
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.bars",
+              "equals": "AB"
+            }
+          },
+          {
+            "type": "meter",
+            "bind": "meters.out1A",
+            "metric": "AUDIO_LEVEL",
+            "label": "1A",
+            "scale": {
+              "min": 0,
+              "max": 3,
+              "steps": 3
+            },
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.bars",
+              "equals": "split"
+            }
+          },
+          {
+            "type": "meter",
+            "bind": "meters.out1B",
+            "metric": "AUDIO_LEVEL",
+            "label": "1B",
+            "scale": {
+              "min": 0,
+              "max": 3,
+              "steps": 3
+            },
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.bars",
+              "equals": "split"
+            }
+          },
+          {
+            "type": "meter",
+            "bind": "meters.out2A",
+            "metric": "AUDIO_LEVEL",
+            "label": "2A",
+            "scale": {
+              "min": 0,
+              "max": 3,
+              "steps": 3
+            },
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.bars",
+              "equals": "split"
+            }
+          },
+          {
+            "type": "meter",
+            "bind": "meters.out2B",
+            "metric": "AUDIO_LEVEL",
+            "label": "2B",
+            "scale": {
+              "min": 0,
+              "max": 3,
+              "steps": 3
+            },
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.bars",
+              "equals": "split"
+            }
+          },
+          {
+            "type": "meter",
+            "bind": "meters.optA",
+            "metric": "AUDIO_LEVEL",
+            "label": "A",
+            "scale": {
+              "min": -15.2288,
+              "max": 10,
+              "ticks": [
+                -15,
+                -10,
+                -5,
+                0,
+                5,
+                10
+              ]
+            },
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.bars",
+              "equals": "opt"
+            }
+          },
+          {
+            "type": "meter",
+            "bind": "meters.optB",
+            "metric": "AUDIO_LEVEL",
+            "label": "B",
+            "scale": {
+              "min": -15.2288,
+              "max": 10,
+              "ticks": [
+                -15,
+                -10,
+                -5,
+                0,
+                5,
+                10
+              ]
+            },
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.bars",
+              "equals": "opt"
+            }
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.matrix",
+            "label": "Mode",
+            "format": "text",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.card",
+              "equals": "out"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.acLed",
+            "label": "AC",
+            "tone": "destructive",
+            "on": "red",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.acLed",
+              "equals": "red"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.acLed",
+            "label": "AC",
+            "tone": "success",
+            "on": "green",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.acLed",
+              "equals": "green"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.acLed",
+            "label": "AC",
+            "tone": "info",
+            "on": "blue",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.acLed",
+              "equals": "blue"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.acLed",
+            "label": "AC",
+            "tone": "warning",
+            "on": "orange",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.acLed",
+              "equals": "orange"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.acLed",
+            "label": "AC",
+            "tone": "neutral",
+            "on": "never",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.acLed",
+              "in": [
+                "off",
+                "unknown"
+              ]
+            }
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.acLed",
+            "label": "AC",
+            "format": "text",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.acLed",
+              "in": [
+                "white"
+              ]
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.dcLed",
+            "label": "DC",
+            "tone": "destructive",
+            "on": "red",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.dcLed",
+              "equals": "red"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.dcLed",
+            "label": "DC",
+            "tone": "success",
+            "on": "green",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.dcLed",
+              "equals": "green"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.dcLed",
+            "label": "DC",
+            "tone": "info",
+            "on": "blue",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.dcLed",
+              "equals": "blue"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.dcLed",
+            "label": "DC",
+            "tone": "warning",
+            "on": "orange",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.dcLed",
+              "equals": "orange"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.dcLed",
+            "label": "DC",
+            "tone": "neutral",
+            "on": "never",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.dcLed",
+              "in": [
+                "off",
+                "unknown"
+              ]
+            }
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.dcLed",
+            "label": "DC",
+            "format": "text",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.dcLed",
+              "in": [
+                "white"
+              ]
+            }
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.temperature",
+            "label": "T",
+            "unit": "°C",
+            "format": "number",
+            "precision": 0,
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.card",
+              "equals": "out"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.in1Led",
+            "label": "In 1",
+            "labelFrom": {
+              "bind": "x.wisycom-rfof.settings.in1Text"
+            },
+            "tone": "destructive",
+            "on": "red",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.in1Led",
+              "equals": "red"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.in1Led",
+            "label": "In 1",
+            "labelFrom": {
+              "bind": "x.wisycom-rfof.settings.in1Text"
+            },
+            "tone": "success",
+            "on": "green",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.in1Led",
+              "equals": "green"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.in1Led",
+            "label": "In 1",
+            "labelFrom": {
+              "bind": "x.wisycom-rfof.settings.in1Text"
+            },
+            "tone": "info",
+            "on": "blue",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.in1Led",
+              "equals": "blue"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.in1Led",
+            "label": "In 1",
+            "labelFrom": {
+              "bind": "x.wisycom-rfof.settings.in1Text"
+            },
+            "tone": "neutral",
+            "on": "never",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.in1Led",
+              "in": [
+                "off",
+                "off green",
+                "off blue",
+                "unknown"
+              ]
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.in2Led",
+            "label": "In 2",
+            "labelFrom": {
+              "bind": "x.wisycom-rfof.settings.in2Text"
+            },
+            "tone": "destructive",
+            "on": "red",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.in2Led",
+              "equals": "red"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.in2Led",
+            "label": "In 2",
+            "labelFrom": {
+              "bind": "x.wisycom-rfof.settings.in2Text"
+            },
+            "tone": "success",
+            "on": "green",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.in2Led",
+              "equals": "green"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.in2Led",
+            "label": "In 2",
+            "labelFrom": {
+              "bind": "x.wisycom-rfof.settings.in2Text"
+            },
+            "tone": "info",
+            "on": "blue",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.in2Led",
+              "equals": "blue"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.in2Led",
+            "label": "In 2",
+            "labelFrom": {
+              "bind": "x.wisycom-rfof.settings.in2Text"
+            },
+            "tone": "neutral",
+            "on": "never",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.in2Led",
+              "in": [
+                "off",
+                "off green",
+                "off blue",
+                "unknown"
+              ]
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.in3Led",
+            "label": "In 3",
+            "labelFrom": {
+              "bind": "x.wisycom-rfof.settings.in3Text"
+            },
+            "tone": "destructive",
+            "on": "red",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.in3Led",
+              "equals": "red"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.in3Led",
+            "label": "In 3",
+            "labelFrom": {
+              "bind": "x.wisycom-rfof.settings.in3Text"
+            },
+            "tone": "success",
+            "on": "green",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.in3Led",
+              "equals": "green"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.in3Led",
+            "label": "In 3",
+            "labelFrom": {
+              "bind": "x.wisycom-rfof.settings.in3Text"
+            },
+            "tone": "info",
+            "on": "blue",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.in3Led",
+              "equals": "blue"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.in3Led",
+            "label": "In 3",
+            "labelFrom": {
+              "bind": "x.wisycom-rfof.settings.in3Text"
+            },
+            "tone": "neutral",
+            "on": "never",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.in3Led",
+              "in": [
+                "off",
+                "off green",
+                "off blue",
+                "unknown"
+              ]
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.in4Led",
+            "label": "In 4",
+            "labelFrom": {
+              "bind": "x.wisycom-rfof.settings.in4Text"
+            },
+            "tone": "destructive",
+            "on": "red",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.in4Led",
+              "equals": "red"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.in4Led",
+            "label": "In 4",
+            "labelFrom": {
+              "bind": "x.wisycom-rfof.settings.in4Text"
+            },
+            "tone": "success",
+            "on": "green",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.in4Led",
+              "equals": "green"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.in4Led",
+            "label": "In 4",
+            "labelFrom": {
+              "bind": "x.wisycom-rfof.settings.in4Text"
+            },
+            "tone": "info",
+            "on": "blue",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.in4Led",
+              "equals": "blue"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.in4Led",
+            "label": "In 4",
+            "labelFrom": {
+              "bind": "x.wisycom-rfof.settings.in4Text"
+            },
+            "tone": "neutral",
+            "on": "never",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.in4Led",
+              "in": [
+                "off",
+                "off green",
+                "off blue",
+                "unknown"
+              ]
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.in5Led",
+            "label": "In 5",
+            "labelFrom": {
+              "bind": "x.wisycom-rfof.settings.in5Text"
+            },
+            "tone": "destructive",
+            "on": "red",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.in5Led",
+              "equals": "red"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.in5Led",
+            "label": "In 5",
+            "labelFrom": {
+              "bind": "x.wisycom-rfof.settings.in5Text"
+            },
+            "tone": "success",
+            "on": "green",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.in5Led",
+              "equals": "green"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.in5Led",
+            "label": "In 5",
+            "labelFrom": {
+              "bind": "x.wisycom-rfof.settings.in5Text"
+            },
+            "tone": "info",
+            "on": "blue",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.in5Led",
+              "equals": "blue"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.in5Led",
+            "label": "In 5",
+            "labelFrom": {
+              "bind": "x.wisycom-rfof.settings.in5Text"
+            },
+            "tone": "neutral",
+            "on": "never",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.in5Led",
+              "in": [
+                "off",
+                "off green",
+                "off blue",
+                "unknown"
+              ]
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.in6Led",
+            "label": "In 6",
+            "labelFrom": {
+              "bind": "x.wisycom-rfof.settings.in6Text"
+            },
+            "tone": "destructive",
+            "on": "red",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.in6Led",
+              "equals": "red"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.in6Led",
+            "label": "In 6",
+            "labelFrom": {
+              "bind": "x.wisycom-rfof.settings.in6Text"
+            },
+            "tone": "success",
+            "on": "green",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.in6Led",
+              "equals": "green"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.in6Led",
+            "label": "In 6",
+            "labelFrom": {
+              "bind": "x.wisycom-rfof.settings.in6Text"
+            },
+            "tone": "info",
+            "on": "blue",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.in6Led",
+              "equals": "blue"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.in6Led",
+            "label": "In 6",
+            "labelFrom": {
+              "bind": "x.wisycom-rfof.settings.in6Text"
+            },
+            "tone": "neutral",
+            "on": "never",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.in6Led",
+              "in": [
+                "off",
+                "off green",
+                "off blue",
+                "unknown"
+              ]
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.in7Led",
+            "label": "In 7",
+            "labelFrom": {
+              "bind": "x.wisycom-rfof.settings.in7Text"
+            },
+            "tone": "destructive",
+            "on": "red",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.in7Led",
+              "equals": "red"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.in7Led",
+            "label": "In 7",
+            "labelFrom": {
+              "bind": "x.wisycom-rfof.settings.in7Text"
+            },
+            "tone": "success",
+            "on": "green",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.in7Led",
+              "equals": "green"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.in7Led",
+            "label": "In 7",
+            "labelFrom": {
+              "bind": "x.wisycom-rfof.settings.in7Text"
+            },
+            "tone": "info",
+            "on": "blue",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.in7Led",
+              "equals": "blue"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.in7Led",
+            "label": "In 7",
+            "labelFrom": {
+              "bind": "x.wisycom-rfof.settings.in7Text"
+            },
+            "tone": "neutral",
+            "on": "never",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.in7Led",
+              "in": [
+                "off",
+                "off green",
+                "off blue",
+                "unknown"
+              ]
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.in8Led",
+            "label": "In 8",
+            "labelFrom": {
+              "bind": "x.wisycom-rfof.settings.in8Text"
+            },
+            "tone": "destructive",
+            "on": "red",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.in8Led",
+              "equals": "red"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.in8Led",
+            "label": "In 8",
+            "labelFrom": {
+              "bind": "x.wisycom-rfof.settings.in8Text"
+            },
+            "tone": "success",
+            "on": "green",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.in8Led",
+              "equals": "green"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.in8Led",
+            "label": "In 8",
+            "labelFrom": {
+              "bind": "x.wisycom-rfof.settings.in8Text"
+            },
+            "tone": "info",
+            "on": "blue",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.in8Led",
+              "equals": "blue"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.in8Led",
+            "label": "In 8",
+            "labelFrom": {
+              "bind": "x.wisycom-rfof.settings.in8Text"
+            },
+            "tone": "neutral",
+            "on": "never",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.in8Led",
+              "in": [
+                "off",
+                "off green",
+                "off blue",
+                "unknown"
+              ]
+            }
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.label",
+            "label": "Input",
+            "format": "text",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.fitted",
+              "equals": true
+            }
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.sideA",
+            "label": "A",
+            "format": "text",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.fitted",
+              "equals": true
+            }
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.sideB",
+            "label": "B",
+            "format": "text",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.fitted",
+              "equals": true
+            }
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.links",
+            "label": "Link",
+            "format": "text",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.fitted",
+              "equals": true
+            }
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.wavelength",
+            "label": "nm",
+            "format": "text",
+            "region": "footer",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.fitted",
+              "equals": true
+            }
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.config",
+            "label": "Config",
+            "format": "text",
+            "region": "footer",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.card",
+              "equals": "out"
+            }
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.slot",
+            "label": "Slot",
+            "format": "text",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.fitted",
+              "equals": false
+            }
+          }
+        ]
+      }
+    },
+    {
+      "deviceTypeId": "plugin:wisycom-rfof/bflx2",
+      "manufacturer": {
+        "id": "wisycom",
+        "name": "Wisycom"
+      },
+      "model": {
+        "id": "bflx2",
+        "name": "BFLx2",
+        "displayName": "BFLx2"
+      },
+      "family": {
+        "id": "wisycom-bfl",
+        "name": "Wisycom BFL fiber links"
+      },
+      "capabilities": {
+        "deviceProperties": true,
+        "name": true
+      },
+      "traits": {
+        "isRackDevice": true,
+        "channelCount": 3
+      },
+      "channelName": {
+        "maxLength": 12,
+        "allowsSpaces": true,
+        "allowedChars": "^[\\x20-\\x7E]*$"
+      },
+      "layout": {
+        "channel": [
+          {
+            "type": "meter",
+            "bind": "meters.level1",
+            "metric": "AUDIO_LEVEL",
+            "label": "1",
+            "scale": {
+              "min": -15,
+              "max": 10,
+              "ticks": [
+                -15,
+                -10,
+                -5,
+                0,
+                5,
+                10
+              ]
+            },
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.bars",
+              "equals": "all-tx"
+            }
+          },
+          {
+            "type": "meter",
+            "bind": "meters.level2",
+            "metric": "AUDIO_LEVEL",
+            "label": "2",
+            "scale": {
+              "min": -15,
+              "max": 10,
+              "ticks": [
+                -15,
+                -10,
+                -5,
+                0,
+                5,
+                10
+              ]
+            },
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.bars",
+              "equals": "all-tx"
+            }
+          },
+          {
+            "type": "meter",
+            "bind": "meters.level1",
+            "metric": "AUDIO_LEVEL",
+            "label": "1",
+            "scale": {
+              "min": -15.2288,
+              "max": 10,
+              "ticks": [
+                -15,
+                -10,
+                -5,
+                0,
+                5,
+                10
+              ]
+            },
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.bars",
+              "equals": "all-rx"
+            }
+          },
+          {
+            "type": "meter",
+            "bind": "meters.level2",
+            "metric": "AUDIO_LEVEL",
+            "label": "2",
+            "scale": {
+              "min": -15.2288,
+              "max": 10,
+              "ticks": [
+                -15,
+                -10,
+                -5,
+                0,
+                5,
+                10
+              ]
+            },
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.bars",
+              "equals": "all-rx"
+            }
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.kindText",
+            "label": "Unit",
+            "format": "text",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.card",
+              "equals": "overview"
+            }
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.line1",
+            "label": "1",
+            "format": "text",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.card",
+              "equals": "overview"
+            }
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.line2",
+            "label": "2",
+            "format": "text",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.card",
+              "equals": "overview"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.boost1",
+            "label": "Bst 1",
+            "tone": "success",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.boostShown1",
+              "equals": true
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.boost2",
+            "label": "Bst 2",
+            "tone": "success",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.boostShown2",
+              "equals": true
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.anyErrors",
+            "label": "Err",
+            "tone": "destructive",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.card",
+              "equals": "overview"
+            }
+          },
+          {
+            "type": "meter",
+            "bind": "meters.level",
+            "metric": "AUDIO_LEVEL",
+            "label": "RF",
+            "scale": {
+              "min": -15,
+              "max": 10,
+              "ticks": [
+                -15,
+                -10,
+                -5,
+                0,
+                5,
+                10
+              ]
+            },
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.bars",
+              "equals": "tx"
+            }
+          },
+          {
+            "type": "meter",
+            "bind": "meters.level",
+            "metric": "AUDIO_LEVEL",
+            "label": "Opt",
+            "scale": {
+              "min": -15.2288,
+              "max": 10,
+              "ticks": [
+                -15,
+                -10,
+                -5,
+                0,
+                5,
+                10
+              ]
+            },
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.bars",
+              "equals": "rx"
+            }
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.TR_MODE",
+            "label": "Mode",
+            "format": "text",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.card",
+              "in": [
+                "tx",
+                "rx"
+              ]
+            }
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.gain",
+            "label": "Gain",
+            "format": "text",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.card",
+              "in": [
+                "tx",
+                "rx"
+              ]
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.over",
+            "label": "Over",
+            "tone": "destructive",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.card",
+              "equals": "tx"
+            }
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.opt",
+            "label": "Opt",
+            "format": "text",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.card",
+              "in": [
+                "tx",
+                "rx"
+              ]
+            }
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.band",
+            "label": "Band",
+            "format": "text",
+            "region": "footer",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.card",
+              "equals": "tx"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.peak",
+            "label": "Peak",
+            "tone": "destructive",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.card",
+              "equals": "rx"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.boost",
+            "label": "Boost",
+            "tone": "success",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.boostShown",
+              "equals": true
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.err",
+            "label": "Err",
+            "tone": "destructive",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.card",
+              "in": [
+                "tx",
+                "rx"
+              ]
+            }
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.amp",
+            "label": "IFB",
+            "format": "text",
+            "region": "footer",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.ampShown",
+              "equals": true
+            }
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.state",
+            "label": "Channel",
+            "format": "text",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.card",
+              "equals": "none"
+            }
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.rf",
+            "label": "RF",
+            "unit": "dB",
+            "format": "number",
+            "precision": 1,
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.card",
+              "equals": "tx"
+            },
+            "region": "detail"
+          }
+        ]
+      }
+    },
+    {
+      "deviceTypeId": "plugin:wisycom-rfof/bflt1",
+      "manufacturer": {
+        "id": "wisycom",
+        "name": "Wisycom"
+      },
+      "model": {
+        "id": "bflt1",
+        "name": "BFLT1",
+        "displayName": "BFLT1"
+      },
+      "family": {
+        "id": "wisycom-bfl1",
+        "name": "Wisycom BFL Bluetooth fiber links"
+      },
+      "capabilities": {
+        "deviceProperties": true,
+        "name": true
+      },
+      "traits": {
+        "channelCount": 1
+      },
+      "channelName": {
+        "maxLength": 12,
+        "allowsSpaces": true,
+        "allowedChars": "^[0-9A-Za-z_ -]*$"
+      },
+      "layout": {
+        "channel": [
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.linkLed",
+            "label": "Link",
+            "tone": "destructive",
+            "on": "red",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.linkLed",
+              "equals": "red"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.linkLed",
+            "label": "Link",
+            "tone": "success",
+            "on": "green",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.linkLed",
+              "equals": "green"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.linkLed",
+            "label": "Link",
+            "tone": "neutral",
+            "on": "never",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.linkLed",
+              "equals": "off"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.boostLed",
+            "label": "Boost",
+            "tone": "destructive",
+            "on": "red",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.boostLed",
+              "equals": "red"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.boostLed",
+            "label": "Boost",
+            "tone": "success",
+            "on": "green",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.boostLed",
+              "equals": "green"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.boostLed",
+            "label": "Boost",
+            "tone": "neutral",
+            "on": "never",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.boostLed",
+              "equals": "off"
+            }
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.mode",
+            "label": "Mode",
+            "format": "text"
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.gain",
+            "label": "Gain",
+            "unit": "dB",
+            "format": "text"
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.band",
+            "label": "Band",
+            "format": "text",
+            "region": "footer"
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.opt",
+            "label": "Opt",
+            "unit": "mW",
+            "format": "number",
+            "precision": 2
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.volts",
+            "label": "Voltage",
+            "unit": "V",
+            "format": "number",
+            "precision": 1,
+            "region": "detail"
+          }
+        ]
+      }
+    },
+    {
+      "deviceTypeId": "plugin:wisycom-rfof/bflr1",
+      "manufacturer": {
+        "id": "wisycom",
+        "name": "Wisycom"
+      },
+      "model": {
+        "id": "bflr1",
+        "name": "BFLR1",
+        "displayName": "BFLR1"
+      },
+      "family": {
+        "id": "wisycom-bfl1",
+        "name": "Wisycom BFL Bluetooth fiber links"
+      },
+      "capabilities": {
+        "deviceProperties": true,
+        "name": true
+      },
+      "traits": {
+        "channelCount": 1
+      },
+      "channelName": {
+        "maxLength": 12,
+        "allowsSpaces": true,
+        "allowedChars": "^[0-9A-Za-z_ -]*$"
+      },
+      "layout": {
+        "channel": [
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.linkLed",
+            "label": "Link",
+            "tone": "destructive",
+            "on": "red",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.linkLed",
+              "equals": "red"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.linkLed",
+            "label": "Link",
+            "tone": "success",
+            "on": "green",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.linkLed",
+              "equals": "green"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.linkLed",
+            "label": "Link",
+            "tone": "neutral",
+            "on": "never",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.linkLed",
+              "equals": "off"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.boostLed",
+            "label": "Boost",
+            "tone": "destructive",
+            "on": "red",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.boostLed",
+              "equals": "red"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.boostLed",
+            "label": "Boost",
+            "tone": "success",
+            "on": "green",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.boostLed",
+              "equals": "green"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.boostLed",
+            "label": "Boost",
+            "tone": "neutral",
+            "on": "never",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.boostLed",
+              "equals": "off"
+            }
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.mode",
+            "label": "Mode",
+            "format": "text"
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.gain",
+            "label": "Gain",
+            "unit": "dB",
+            "format": "text"
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.opt",
+            "label": "Opt",
+            "unit": "mW",
+            "format": "number",
+            "precision": 2
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.volts",
+            "label": "Voltage",
+            "unit": "V",
+            "format": "number",
+            "precision": 1,
+            "region": "detail"
+          }
+        ]
+      }
+    },
+    {
+      "deviceTypeId": "plugin:wisycom-rfof/mfl",
+      "manufacturer": {
+        "id": "wisycom",
+        "name": "Wisycom"
+      },
+      "model": {
+        "id": "mfl",
+        "name": "MFL",
+        "displayName": "MFL"
+      },
+      "family": {
+        "id": "wisycom-mfl",
+        "name": "Wisycom MFL fiber links"
+      },
+      "capabilities": {
+        "deviceProperties": true,
+        "name": true,
+        "frequency": true,
+        "meters": true
+      },
+      "traits": {
+        "isRackDevice": true,
+        "channelCount": 5
+      },
+      "channelName": {
+        "maxLength": 12,
+        "allowsSpaces": true,
+        "allowedChars": "^[\\x20-\\x7E]*$"
+      },
+      "layout": {
+        "channel": [
+          {
+            "type": "meter",
+            "bind": "meters.slot1",
+            "metric": "AUDIO_LEVEL",
+            "label": "1",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.bars",
+              "equals": "overview"
+            }
+          },
+          {
+            "type": "meter",
+            "bind": "meters.slot2",
+            "metric": "AUDIO_LEVEL",
+            "label": "2",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.bars",
+              "equals": "overview"
+            }
+          },
+          {
+            "type": "meter",
+            "bind": "meters.slot3",
+            "metric": "AUDIO_LEVEL",
+            "label": "3",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.bars",
+              "equals": "overview"
+            }
+          },
+          {
+            "type": "meter",
+            "bind": "meters.slot4",
+            "metric": "AUDIO_LEVEL",
+            "label": "4",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.bars",
+              "equals": "overview"
+            }
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.config",
+            "label": "Config",
+            "format": "text",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.card",
+              "equals": "overview"
+            }
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.opt1",
+            "label": "1",
+            "format": "text",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.card",
+              "equals": "overview"
+            }
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.opt2",
+            "label": "2",
+            "format": "text",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.card",
+              "equals": "overview"
+            }
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.opt3",
+            "label": "3",
+            "format": "text",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.card",
+              "equals": "overview"
+            }
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.opt4",
+            "label": "4",
+            "format": "text",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.card",
+              "equals": "overview"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.anyErrors",
+            "label": "Err",
+            "tone": "destructive",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.card",
+              "equals": "overview"
+            }
+          },
+          {
+            "type": "meter",
+            "bind": "meters.af",
+            "metric": "AUDIO_LEVEL",
+            "label": "RF",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.bars",
+              "equals": "module"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "meters.afPeak",
+            "label": "Over",
+            "tone": "destructive",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.card",
+              "equals": "module"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "meters.rfPowerOn",
+            "label": "On",
+            "tone": "success",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.card",
+              "equals": "module"
+            }
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.mode",
+            "label": "Mode",
+            "format": "text",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.cardType",
+              "in": [
+                "RX",
+                "TX"
+              ]
+            }
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.optText",
+            "label": "Opt",
+            "format": "text",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.cardType",
+              "equals": "RX"
+            }
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.band",
+            "label": "Band",
+            "format": "text",
+            "region": "footer",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.bandShown",
+              "equals": true
+            }
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.pawText",
+            "label": "PAW",
+            "format": "text",
+            "region": "footer",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.pawShown",
+              "equals": true
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.booster",
+            "label": "Boost",
+            "tone": "success",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.boosterAvailable",
+              "equals": true
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.opticalPowerLost",
+            "label": "Lost",
+            "tone": "destructive",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.alarmRed",
+              "equals": true
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.opticalPowerLost",
+            "label": "Lost",
+            "tone": "warning",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.alarmRed",
+              "equals": false
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.hasErrors",
+            "label": "Err",
+            "tone": "destructive",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.card",
+              "equals": "module"
+            }
+          },
+          {
+            "type": "value",
+            "bind": "meters.rfLevel",
+            "label": "RF",
+            "format": "number",
+            "precision": 2,
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.card",
+              "equals": "module"
+            },
+            "region": "detail"
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.opticalPowerLow",
+            "label": "Low",
+            "tone": "destructive",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.alarmRed",
+              "equals": true
+            },
+            "region": "detail"
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.opticalPowerLow",
+            "label": "Low",
+            "tone": "warning",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.alarmRed",
+              "equals": false
+            },
+            "region": "detail"
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.opticalPowerHigh",
+            "label": "High",
+            "tone": "destructive",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.alarmRed",
+              "equals": true
+            },
+            "region": "detail"
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.opticalPowerHigh",
+            "label": "High",
+            "tone": "warning",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.alarmRed",
+              "equals": false
+            },
+            "region": "detail"
+          }
+        ]
+      }
+    },
+    {
+      "deviceTypeId": "plugin:wisycom-rfof/mflc",
+      "manufacturer": {
+        "id": "wisycom",
+        "name": "Wisycom"
+      },
+      "model": {
+        "id": "mflc",
+        "name": "MFLC",
+        "displayName": "MFLC"
+      },
+      "family": {
+        "id": "wisycom-mfl",
+        "name": "Wisycom MFL fiber links"
+      },
+      "capabilities": {
+        "deviceProperties": true,
+        "name": true,
+        "frequency": true,
+        "meters": true
+      },
+      "traits": {
+        "isRackDevice": true,
+        "channelCount": 5
+      },
+      "channelName": {
+        "maxLength": 12,
+        "allowsSpaces": true,
+        "allowedChars": "^[\\x20-\\x7E]*$"
+      },
+      "layout": {
+        "channel": [
+          {
+            "type": "meter",
+            "bind": "meters.slot1",
+            "metric": "AUDIO_LEVEL",
+            "label": "1",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.bars",
+              "equals": "overview"
+            }
+          },
+          {
+            "type": "meter",
+            "bind": "meters.slot2",
+            "metric": "AUDIO_LEVEL",
+            "label": "2",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.bars",
+              "equals": "overview"
+            }
+          },
+          {
+            "type": "meter",
+            "bind": "meters.slot3",
+            "metric": "AUDIO_LEVEL",
+            "label": "3",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.bars",
+              "equals": "overview"
+            }
+          },
+          {
+            "type": "meter",
+            "bind": "meters.slot4",
+            "metric": "AUDIO_LEVEL",
+            "label": "4",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.bars",
+              "equals": "overview"
+            }
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.config",
+            "label": "Config",
+            "format": "text",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.card",
+              "equals": "overview"
+            }
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.opt1",
+            "label": "1",
+            "format": "text",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.card",
+              "equals": "overview"
+            }
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.opt2",
+            "label": "2",
+            "format": "text",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.card",
+              "equals": "overview"
+            }
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.opt3",
+            "label": "3",
+            "format": "text",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.card",
+              "equals": "overview"
+            }
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.opt4",
+            "label": "4",
+            "format": "text",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.card",
+              "equals": "overview"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.anyErrors",
+            "label": "Err",
+            "tone": "destructive",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.card",
+              "equals": "overview"
+            }
+          },
+          {
+            "type": "meter",
+            "bind": "meters.af",
+            "metric": "AUDIO_LEVEL",
+            "label": "RF",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.bars",
+              "equals": "module"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "meters.afPeak",
+            "label": "Over",
+            "tone": "destructive",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.card",
+              "equals": "module"
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "meters.rfPowerOn",
+            "label": "On",
+            "tone": "success",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.card",
+              "equals": "module"
+            }
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.mode",
+            "label": "Mode",
+            "format": "text",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.cardType",
+              "in": [
+                "RX",
+                "TX"
+              ]
+            }
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.optText",
+            "label": "Opt",
+            "format": "text",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.cardType",
+              "equals": "RX"
+            }
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.band",
+            "label": "Band",
+            "format": "text",
+            "region": "footer",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.bandShown",
+              "equals": true
+            }
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.pawText",
+            "label": "PAW",
+            "format": "text",
+            "region": "footer",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.pawShown",
+              "equals": true
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.booster",
+            "label": "Boost",
+            "tone": "success",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.boosterAvailable",
+              "equals": true
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.opticalPowerLost",
+            "label": "Lost",
+            "tone": "destructive",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.alarmRed",
+              "equals": true
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.opticalPowerLost",
+            "label": "Lost",
+            "tone": "warning",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.alarmRed",
+              "equals": false
+            }
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.hasErrors",
+            "label": "Err",
+            "tone": "destructive",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.card",
+              "equals": "module"
+            }
+          },
+          {
+            "type": "value",
+            "bind": "meters.rfLevel",
+            "label": "RF",
+            "format": "number",
+            "precision": 2,
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.card",
+              "equals": "module"
+            },
+            "region": "detail"
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.opticalPowerLow",
+            "label": "Low",
+            "tone": "destructive",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.alarmRed",
+              "equals": true
+            },
+            "region": "detail"
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.opticalPowerLow",
+            "label": "Low",
+            "tone": "warning",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.alarmRed",
+              "equals": false
+            },
+            "region": "detail"
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.opticalPowerHigh",
+            "label": "High",
+            "tone": "destructive",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.alarmRed",
+              "equals": true
+            },
+            "region": "detail"
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.opticalPowerHigh",
+            "label": "High",
+            "tone": "warning",
+            "visibleWhen": {
+              "bind": "x.wisycom-rfof.settings.alarmRed",
+              "equals": false
+            },
+            "region": "detail"
+          }
+        ]
+      }
+    },
+    {
+      "deviceTypeId": "plugin:wisycom-rfof/bfa",
+      "manufacturer": {
+        "id": "wisycom",
+        "name": "Wisycom"
+      },
+      "model": {
+        "id": "bfa",
+        "name": "BFA",
+        "displayName": "BFA"
+      },
+      "family": {
+        "id": "wisycom-antenna",
+        "name": "Wisycom Powered antennas"
+      },
+      "capabilities": {
+        "deviceProperties": true,
+        "name": true
+      },
+      "traits": {
+        "channelCount": 1
+      },
+      "channelName": {
+        "maxLength": 12,
+        "allowsSpaces": true,
+        "allowedChars": "^[\\x20-\\x7E]*$"
+      },
+      "layout": {
+        "channel": [
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.gain",
+            "label": "Gain",
+            "format": "text"
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.filter",
+            "label": "Filter",
+            "format": "text"
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.alarmDcIn",
+            "label": "DC in",
+            "tone": "destructive"
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.supply",
+            "label": "Supply",
+            "unit": "V",
+            "format": "number",
+            "precision": 1,
+            "region": "detail"
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.statusLed",
+            "label": "LED",
+            "format": "text",
+            "region": "detail"
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.alarmDcOut",
+            "label": "DC out",
+            "tone": "destructive"
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.boost",
+            "label": "Boost",
+            "tone": "info",
+            "region": "detail"
+          }
+        ]
+      }
+    },
+    {
+      "deviceTypeId": "plugin:wisycom-rfof/lfa",
+      "manufacturer": {
+        "id": "wisycom",
+        "name": "Wisycom"
+      },
+      "model": {
+        "id": "lfa",
+        "name": "LFA",
+        "displayName": "LFA"
+      },
+      "family": {
+        "id": "wisycom-antenna",
+        "name": "Wisycom Powered antennas"
+      },
+      "capabilities": {
+        "deviceProperties": true,
+        "name": true
+      },
+      "traits": {
+        "channelCount": 1
+      },
+      "channelName": {
+        "maxLength": 12,
+        "allowsSpaces": true,
+        "allowedChars": "^[\\x20-\\x7E]*$"
+      },
+      "layout": {
+        "channel": [
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.gain",
+            "label": "Gain",
+            "format": "text"
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.filter",
+            "label": "Filter",
+            "format": "text"
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.alarmDcIn",
+            "label": "DC in",
+            "tone": "destructive"
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.supply",
+            "label": "Supply",
+            "unit": "V",
+            "format": "number",
+            "precision": 1,
+            "region": "detail"
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.statusLed",
+            "label": "LED",
+            "format": "text",
+            "region": "detail"
+          }
+        ]
+      }
+    },
+    {
+      "deviceTypeId": "plugin:wisycom-rfof/adfa",
+      "manufacturer": {
+        "id": "wisycom",
+        "name": "Wisycom"
+      },
+      "model": {
+        "id": "adfa",
+        "name": "ADFA",
+        "displayName": "ADFA"
+      },
+      "family": {
+        "id": "wisycom-antenna",
+        "name": "Wisycom Powered antennas"
+      },
+      "capabilities": {
+        "deviceProperties": true,
+        "name": true
+      },
+      "traits": {
+        "channelCount": 1
+      },
+      "channelName": {
+        "maxLength": 12,
+        "allowsSpaces": true,
+        "allowedChars": "^[\\x20-\\x7E]*$"
+      },
+      "layout": {
+        "channel": [
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.gain",
+            "label": "Gain",
+            "format": "text"
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.filter",
+            "label": "Filter",
+            "format": "text"
+          },
+          {
+            "type": "indicator",
+            "bind": "x.wisycom-rfof.settings.alarmDcIn",
+            "label": "DC in",
+            "tone": "destructive"
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.supply",
+            "label": "Supply",
+            "unit": "V",
+            "format": "number",
+            "precision": 1,
+            "region": "detail"
+          },
+          {
+            "type": "value",
+            "bind": "x.wisycom-rfof.settings.statusLed",
+            "label": "LED",
+            "format": "text",
+            "region": "detail"
+          }
+        ]
+      }
+    }
+  ],
+  "pluginConfigFields": [
+    {
+      "id": "discoveryNote",
+      "type": "static-text",
+      "label": "Wisycom RF over fiber units (MFL, MFLC, BFLx2, MATF) on this computer's network are found automatically, with the powered antennas (BFA, LFA, ADFA) connected to them. A unit takes one controller at a time: add each unit in one place only."
+    },
+    {
+      "id": "addresses",
+      "type": "textinput",
+      "label": "Additional unit addresses",
+      "default": "",
+      "help": "Comma-separated IP addresses to ask directly, for units on another subnet."
+    },
+    {
+      "id": "networkInterface",
+      "type": "textinput",
+      "label": "Network adapter",
+      "default": "",
+      "help": "Limit discovery to one adapter, by name (en0) or IPv4 address. Blank: every adapter."
+    },
+    {
+      "id": "broadcastDiscovery",
+      "type": "checkbox",
+      "label": "Search the local network",
+      "default": true
+    },
+    {
+      "id": "bluetooth",
+      "type": "checkbox",
+      "label": "Bluetooth discovery",
+      "default": false,
+      "help": "Finds BFLT1 and BFLR1 units over this computer's Bluetooth. The first connection to a unit has to be approved on the unit. Off: the plugin does not use Bluetooth at all."
+    },
+    {
+      "id": "diagnosticLogging",
+      "type": "checkbox",
+      "label": "Field diagnostic logs",
+      "default": false,
+      "help": "Reconnect the unit to start a local capture. The plugin log shows the file path."
+    },
+    {
+      "id": "simulate",
+      "type": "checkbox",
+      "label": "Simulated units (for checking settings and card layouts)",
+      "default": false,
+      "help": "Adds one simulated unit for every supported product, each at its own address starting 127.0.10.1, so every card and settings dialog can be looked at with nothing attached. Simulated units are not real: their values only change when you change them here."
+    },
+    {
+      "id": "port",
+      "type": "number",
+      "label": "Default data port",
+      "default": 2101,
+      "min": 1,
+      "max": 65535,
+      "step": 1
+    },
+    {
+      "id": "meterIntervalMs",
+      "type": "number",
+      "label": "Meter interval",
+      "unit": "ms",
+      "default": 250,
+      "min": 100,
+      "max": 5000,
+      "step": 50,
+      "help": "How often RF and audio levels are read."
+    },
+    {
+      "id": "refreshIntervalMs",
+      "type": "number",
+      "label": "Refresh interval",
+      "unit": "ms",
+      "default": 5000,
+      "min": 1000,
+      "max": 60000,
+      "step": 500,
+      "help": "How often every setting is read again."
+    }
+  ],
+  "stateKeys": [
+    "connection",
+    "deviceName",
+    "matrixZones",
+    "serial",
+    "channelName",
+    "frequency",
+    "meters",
+    "battery",
+    "slotBattery",
+    "slotTypes",
+    "txPower",
+    "rfState",
+    {
+      "key": "x.wisycom-rfof.unit",
+      "scope": "device",
+      "op": "merge"
+    },
+    {
+      "key": "x.wisycom-rfof.settings",
+      "scope": "channel",
+      "op": "merge"
+    }
+  ],
+  "deviceConfigFields": [
+    {
+      "id": "host",
+      "manualOnly": true,
+      "type": "textinput",
+      "label": "IP address",
+      "help": "The address of the unit's Ethernet port."
+    },
+    {
+      "id": "port",
+      "manualOnly": true,
+      "type": "number",
+      "label": "Data port",
+      "default": 2101,
+      "min": 1,
+      "max": 65535,
+      "step": 1,
+      "help": "The data port of the unit's Ethernet module. 2101 unless it was changed."
+    },
+    {
+      "id": "password",
+      "manualOnly": true,
+      "type": "textinput",
+      "label": "Unit password",
+      "help": "Only for a unit whose password was changed. Leave blank otherwise."
+    }
+  ]
+}
