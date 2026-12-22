@@ -135,7 +135,11 @@ async function bflx2Simulator(m, kind = 1) {
 
 /** A BFLT1 or BFLR1 whose supply and optical readings move. */
 async function bfl1Simulator(m) {
-  const unit = await startBfl1Fake({ model: m.id, statusEveryMs: 250 });
+  // a transmitter with the band-pass filters of the Europe, UK and USA version, and its tunable filter
+  const bands = ['170-608', '170-698', '170-1160', '170-1260', '470-608', '470-698', '470-1160', '470-1260', '518-608', '518-698', '518-1160',
+    '518-1260', '566-698', '566-1160', '566-1260', '960-1160', '960-1260', '820-832', '733-758', '940-960'];
+  const filters = [...bands.map((b, i) => ({ flags: 3, name: `BP${i + 1}`, min: +b.split('-')[0], max: +b.split('-')[1] })), { flags: 7, name: 'TUNE', min: 580, max: 620 }];
+  const unit = await startBfl1Fake({ model: m.id, statusEveryMs: 250, ...(m.id === 'bflt1' ? { filters, state: { filterId: filters.length - 1 } } : {}) });
   const timer = setInterval(() => {
     unit.state.supplyVolts = Math.round(12000 + 150 * wobble(3));
     unit.state.photodiode = Math.round(800 + 120 * wobble(4));

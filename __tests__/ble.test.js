@@ -605,7 +605,7 @@ test('ble manager: a worker that exits is replaced on the next use, and open str
     // the next use starts another
     assert.equal(await manager.startScan(), true);
     assert.equal(manager.running, true);
-    assert.equal(fake.workers, 2);
+    await until(() => fake.workers === 2, 'the second worker');
     assert.equal(manager.starts, 2);
   } finally {
     await manager.shutdown();
@@ -630,7 +630,7 @@ test('ble manager: a worker that stops answering is killed, and the plugin carri
     assert.equal(down, 1);
     assert.equal(child.signalCode, 'SIGKILL');
     assert.equal(await manager.startScan(), true);
-    assert.equal(fake.workers, 2);
+    await until(() => fake.workers === 2, 'the second worker');
 
     // library calls that never finish, in a worker that still answers: the write is given up on by killing it
     await delay(80);
@@ -752,6 +752,7 @@ test('ble: a unit is found as bt:<serial>, paired, opened, set and heard from, t
     // pairing first, then the connection with the pairing value and the advertised token, then the session
     const value = (hashBytes(TX.passcode, Buffer.from(TX.pairingBytes, 'hex')) ^ TX.token) >>> 0;
     const le = Buffer.alloc(4); le.writeUInt32LE(value);
+    await until(() => framesTo(side.fake, 'radio-1').length >= 5, 'the opening frames');
     assert.deepEqual(framesTo(side.fake, 'radio-1').slice(0, 5), ['6/0', `6/1 ${le.toString('hex')}`, '0/0', '2/0 003200', '0/15']);
     // the keep-alive starts once the connection is accepted
     await until(() => side.fake.log.filter((e) => e.what === 'write' && e.id === 'radio-1' && e.characteristic.startsWith('75a9f022')).length >= 2, 'a keep-alive', 3500);
@@ -778,6 +779,7 @@ test('ble: a unit is found as bt:<serial>, paired, opened, set and heard from, t
     const at = side.fake.log.length;
     await adapter.close();
     await until(() => side.fake.log.slice(at).some((e) => e.what === 'disconnect' && e.id === 'radio-1'), 'the disconnect');
+    await until(() => framesTo(side.fake, 'radio-1', at).at(-1) === '0/1', 'the close');
     assert.equal(framesTo(side.fake, 'radio-1', at).at(-1), '0/1');
     assert.deepEqual(adapter.fatal, []);
     assert.equal(other.state.connection.connected, true);
@@ -807,6 +809,7 @@ test('ble: a pairing is kept and used again, also after a restart, without askin
     let from = side.fake.log.length;
     const second = adapterFor(`bt:${TX_SERIAL}`, 'bflt1');
     await second.adapter.open();
+    await until(() => framesTo(side.fake, 'radio-1', from).length > 0, 'the connection value');
     assert.equal(framesTo(side.fake, 'radio-1', from)[0].startsWith('6/1 '), true);
     assert.equal(framesTo(side.fake, 'radio-1', from).includes('6/0'), false);
     await second.adapter.close();
@@ -818,6 +821,7 @@ test('ble: a pairing is kept and used again, also after a restart, without askin
     const third = adapterFor(`bt:${TX_SERIAL}`, 'bflt1');
     await third.adapter.open();
     const le = Buffer.alloc(4); le.writeUInt32LE((hashBytes(TX.passcode, Buffer.from(TX.pairingBytes, 'hex')) ^ 0x7777) >>> 0);
+    await until(() => framesTo(side.fake, 'radio-1', from).length > 0, 'the connection value');
     assert.equal(framesTo(side.fake, 'radio-1', from)[0], `6/1 ${le.toString('hex')}`);
     assert.deepEqual(third.warnings, []);
     await third.adapter.close();
@@ -896,6 +900,7 @@ test('ble: a unit that refuses a kept pairing is forgotten, and so is one whose 
     side.fake.send({ cmd: 'set', id: 'radio-1', values: { signs: null } });
     const b = adapterFor(`bt:${TX_SERIAL}`, 'bflt1');
     await b.adapter.open();
+    await until(() => framesTo(side.fake, 'radio-1', from).length > 0, 'the pairing request');
     assert.equal(framesTo(side.fake, 'radio-1', from)[0], '6/0');
     assert.equal(side.store.get(TX_SERIAL).pc, 0x11111111);
     await b.adapter.close();

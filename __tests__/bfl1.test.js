@@ -189,12 +189,17 @@ test('bfl1: the settings read at start-up are reported, with the name as the cha
 test('bfl1: the settings offered, for each model', async () => {
   await withUnit('bflt1', {}, ({ dev }) => {
     const p = Object.fromEntries(dev.properties().map((x) => [x.id, x]));
-    assert.deepEqual(Object.keys(p), ['name', 'rfMode', 'gain', 'boost', 'link', 'filter', 'tunableFrequency', 'band', 'opticalPower', 'voltage']);
+    assert.deepEqual(Object.keys(p), ['name', 'rfMode', 'gain', 'boost', 'link', 'filterType', 'filter', 'tunableFrequency', 'band', 'opticalPower', 'voltage']);
     assert.deepEqual(p.name.value, { type: 'string', maxLength: 12 });
     assert.deepEqual(p.rfMode.value.options, ['IFB', 'ANT']);
     assert.deepEqual(p.gain.value.options, ['-6', '±0', '+6']);
-    // valid and visible filters only: the third is not visible
-    assert.deepEqual(p.filter.value.options, ['470-550', '550-630', 'Tunable']);
+    // the kind of filter, then the band-pass filters that are valid and visible (the third is not visible)
+    assert.deepEqual(p.filterType.value.options, ['Tunable', 'Bandpass']);
+    assert.deepEqual(p.filter.value.options, ['470-550', '550-630']);
+    assert.equal(p.filter.label, 'Bandpass (MHz)');
+    // the band-pass list shows for Bandpass, the tuning centre for Tunable
+    assert.deepEqual(p.filter.visibleWhen, { property: 'filterType', in: ['Bandpass'] });
+    assert.deepEqual(p.tunableFrequency.visibleWhen, { property: 'filterType', in: ['Tunable'] });
     assert.deepEqual(p.tunableFrequency.value, { type: 'number', unit: 'MHz', min: 460, max: 740, step: 1 });
     assert.equal(p.opticalPower.access, 'readOnly');
     assert.equal(p.voltage.access, 'readOnly');
@@ -306,7 +311,8 @@ test('bflt1: boost and link are only ever switched to the other state', async ()
 test('bflt1: a filter is chosen from the valid, visible ones and written as its index', async () => {
   await withUnit('bflt1', { state: { mode: 1, filterId: 0 } }, async ({ unit, dev, settings, card }) => {
     const from = unit.log.length;
-    await refused(dev.set({ propertyId: 'filter', value: '630-710' }), /not a filter/);
+    await refused(dev.set({ propertyId: 'filter', value: '630-710' }), /not a band-pass filter/);
+    await refused(dev.set({ propertyId: 'filter', value: 'Tunable' }), /not a band-pass filter/);
     assert.equal(unit.log.length, from);
     await dev.set({ propertyId: 'filter', value: '550-630' });
     assert.deepEqual(sent(unit, from).slice(0, 3), ['64/1 0:300=01', '2/2 2c01', '2/3']);
@@ -319,12 +325,34 @@ test('bflt1: a filter is chosen from the valid, visible ones and written as its 
 
     // choosing the tunable filter reads its record again
     const tune = unit.log.length;
-    await dev.set({ propertyId: 'filter', value: 'Tunable' });
+    assert.equal(settings.filterType, 'Bandpass');
+    await dev.set({ propertyId: 'filterType', value: 'Tunable' });
     assert.deepEqual(sent(unit, tune).slice(0, 4), ['64/1 0:300=03', '64/1 3:305', '2/2 2c01', '2/3']);
     assert.equal(card.filter, 'Tunable');
+    assert.deepEqual([settings.filterType, settings.filter], ['Tunable', null]);
     assert.equal(card.tuned, true);
     assert.equal(card.filterFreq, '580-620');
     assert.equal(card.band, '580-620 MHz', 'the strip shows the range as tuned');
+
+    // back to Bandpass: the band-pass filter used last; the kind already in use writes nothing
+    const back = unit.log.length;
+    await dev.set({ propertyId: 'filterType', value: 'Bandpass' });
+    assert.equal(sent(unit, back)[0], '64/1 0:300=01');
+    assert.deepEqual([settings.filterType, settings.filter, card.band], ['Bandpass', '550-630', '550-630 MHz']);
+    const same = unit.log.length;
+    await dev.set({ propertyId: 'filterType', value: 'Bandpass' });
+    assert.equal(unit.log.length, same);
+    await refused(dev.set({ propertyId: 'filterType', value: 'Notch' }), /not a kind of filter/);
+  });
+});
+
+test('bflt1: Bandpass chosen with no band-pass filter used before takes the first the unit lists', async () => {
+  await withUnit('bflt1', { state: { mode: 1, filterId: 3 } }, async ({ unit, dev, settings }) => {
+    assert.equal(settings.filterType, 'Tunable');
+    const from = unit.log.length;
+    await dev.set({ propertyId: 'filterType', value: 'Bandpass' });
+    assert.equal(sent(unit, from)[0], '64/1 0:300=00');
+    assert.deepEqual([settings.filterType, settings.filter], ['Bandpass', '470-550']);
   });
 });
 
@@ -376,7 +404,7 @@ test('bflr1: gain needs the link on and ANT mode; boost is refused in ANT mode',
 test('bflr1: there is no link, filter or filter frequency setting, and readings cannot be written', async () => {
   await withUnit('bflr1', {}, async ({ unit, dev }) => {
     const from = unit.log.filter((r) => r.group === 64).length;
-    for (const propertyId of ['link', 'filter', 'tunableFrequency']) await refused(dev.set({ propertyId, value: true }), /no .* setting/);
+    for (const propertyId of ['link', 'filterType', 'filter', 'tunableFrequency']) await refused(dev.set({ propertyId, value: true }), /no .* setting/);
     for (const propertyId of ['opticalPower', 'voltage']) await refused(dev.set({ propertyId, value: 1 }), /read-only/);
     await refused(dev.set({ propertyId: 'nothing', value: 1 }));
     assert.equal(unit.log.filter((r) => r.group === 64).length, from);

@@ -27,6 +27,8 @@ export const PARAM = Object.freeze({
 export const CONTROL = Object.freeze({ AUTOSTATUS: 0, SAVE: 2, SAVE_ALL: 3 });
 export const MODE = Object.freeze({ IFB: 0, ANT: 1 });
 export const FILTER = Object.freeze({ VALID: 1, VISIBLE: 2, TUNABLE: 4, SAW: 8 });
+/** The two kinds of filter, as the filter type setting names them. */
+export const FILTER_TYPE = Object.freeze({ TUNABLE: 'Tunable', BANDPASS: 'Bandpass' });
 export const EVENT = Object.freeze({ SETTING_CHANGED: 1, FREQUENCY_CHANGED: 2 });
 export const LED_RED = 1;
 
@@ -156,6 +158,8 @@ export class Bfl1Device {
     /** A transmitter's filters, by index (null until the count is read; an entry is null until its record is). */
     this.filters = null;
     this.filter = null;
+    /** The fixed band-pass filter last in use: the one the Bandpass choice goes back to. */
+    this.lastFixed = null;
     /** What a transmitter passes in IFB mode: the RF range of the configuration, in MHz. */
     this.ifbRange = null;
 
@@ -345,6 +349,7 @@ export class Bfl1Device {
         const f = this.filters[p[4]];
         const changed = this.filter !== f;
         this.filter = f;
+        if (f && !(f.flags & FILTER.TUNABLE)) this.lastFixed = f;
         // a tunable filter's range moves with its tuning: its record is read again whenever it is (still) selected
         if (this.ready && f && (changed || f.flags & FILTER.TUNABLE) && (f.flags & FILTER.TUNABLE)) await this.#read(PARAM.FILTER_RECORD, f.id);
         return;
@@ -356,10 +361,15 @@ export class Bfl1Device {
 
   // ---------------------------------------------------------------- settings
 
-  /** The filters that can be chosen: valid and visible ones, each once by the way it is written out. */
+  /** The fixed band-pass filters that can be chosen: valid and visible ones, each once by its range. */
   #filterChoices() {
     const seen = new Set();
-    return (this.filters ?? []).filter((f) => f && (f.flags & 3) === 3 && !seen.has(filterText(f)) && seen.add(filterText(f)));
+    return (this.filters ?? []).filter((f) => f && (f.flags & 3) === 3 && !(f.flags & FILTER.TUNABLE) && !seen.has(filterText(f)) && seen.add(filterText(f)));
+  }
+
+  /** The kinds of filter the unit has: the tunable one, the fixed band-pass ones. */
+  #filterTypes() {
+    return [...(this.#tunable() ? [FILTER_TYPE.TUNABLE] : []), ...(this.#filterChoices().length ? [FILTER_TYPE.BANDPASS] : [])];
   }
 
   /** The filter whose frequency can be tuned: the first valid, visible, tunable one. */
@@ -382,11 +392,14 @@ export class Bfl1Device {
     ];
     if (this.transmitter) {
       out.push(prop('link', 'Link', 'general', { type: 'boolean' }));
-      const filters = this.#filterChoices();
-      if (filters.length) out.push(prop('filter', 'Filter', 'filter', { type: 'enum', options: filters.map(filterText) }));
-      if (this.#tunable()) out.push(prop('tunableFrequency', 'Tunable filter centre frequency', 'filter', { type: 'number', unit: 'MHz', min: TUNE_MIN, max: TUNE_MAX, step: 1 }));
+      // the kind of filter first; then the band-pass filter to use, or where the tunable one is centred
+      const filters = this.#filterChoices(), types = this.#filterTypes();
+      const when = (type) => ({ visibleWhen: { property: 'filterType', in: [type] } });
+      if (types.length) out.push(prop('filterType', 'Filter', 'filter', { type: 'enum', options: types }));
+      if (filters.length) out.push({ ...prop('filter', 'Bandpass (MHz)', 'filter', { type: 'enum', options: filters.map(filterText) }), ...when(FILTER_TYPE.BANDPASS) });
+      if (this.#tunable()) out.push({ ...prop('tunableFrequency', 'Tunable filter centre frequency', 'filter', { type: 'number', unit: 'MHz', min: TUNE_MIN, max: TUNE_MAX, step: 1 }), ...when(FILTER_TYPE.TUNABLE) });
       // what the unit passes now, as the card shows it
-      if (filters.length) out.push(prop('band', 'Pass band', 'filter', { type: 'string' }, 'readOnly'));
+      if (types.length) out.push(prop('band', 'Pass band', 'filter', { type: 'string' }, 'readOnly'));
     }
     out.push(
       prop('opticalPower', 'Optical power', 'status', { type: 'number', unit: 'mW' }, 'readOnly'),
@@ -465,11 +478,23 @@ export class Bfl1Device {
         if (value !== !!this.linkOn) await this.#write(PARAM.LINK, Buffer.from([value ? 1 : 0]));
         break;
       }
+      case 'filterType': {
+        only(this.transmitter);
+        if (ifb) throw bad('The filter cannot be changed in IFB mode');
+        if (!this.#filterTypes().includes(value)) throw bad(`${value} is not a kind of filter this unit has`);
+        const now = this.filter && (this.filter.flags & FILTER.TUNABLE) ? FILTER_TYPE.TUNABLE : FILTER_TYPE.BANDPASS;
+        if (value === now && this.filter) break;
+        // the tunable filter, or the band-pass filter used last (the first the unit lists when none was)
+        const f = value === FILTER_TYPE.TUNABLE ? this.#tunable()
+          : this.#filterChoices().find((x) => x === this.lastFixed) ?? this.#filterChoices()[0];
+        await this.#write(PARAM.FILTER_ID, Buffer.from([f.id]));
+        break;
+      }
       case 'filter': {
         only(this.transmitter);
         if (ifb) throw bad('The filter cannot be changed in IFB mode');
         const f = this.#filterChoices().find((x) => filterText(x) === value);
-        if (!f) throw bad(`${value} is not a filter this unit offers`);
+        if (!f) throw bad(`${value} is not a band-pass filter this unit offers`);
         await this.#write(PARAM.FILTER_ID, Buffer.from([f.id]));
         break;
       }
@@ -523,7 +548,9 @@ export class Bfl1Device {
     if (this.transmitter) {
       Object.assign(unit, {
         link: this.linkOn,
-        filter: this.filter ? filterText(this.filter) : null,
+        filterType: !this.filter ? null : this.filter.flags & FILTER.TUNABLE ? FILTER_TYPE.TUNABLE : FILTER_TYPE.BANDPASS,
+        // the band-pass filter in use; none while the tunable filter is
+        filter: this.filter && !(this.filter.flags & FILTER.TUNABLE) ? filterText(this.filter) : null,
         // the middle of the tunable filter's range
         tunableFrequency: tunable ? tunable.min + Math.trunc((tunable.max - tunable.min) / 2) : null,
       });
