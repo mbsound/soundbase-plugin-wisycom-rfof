@@ -45,6 +45,43 @@ test('NETv21 messages have a 10-byte header and a little-endian size', () => {
   assert.equal(netv21.parse(x), null);
 });
 
+test('a frame that grows past the largest message is dropped, escaped bytes included', () => {
+  const got = [];
+  const d = new slip.Decoder((m) => got.push(m.length));
+  // 16384 bytes fit in a frame; the message itself is then too long for either command set
+  d.push(Buffer.concat([Buffer.from([slip.BOF]), Buffer.alloc(slip.MAX_MESSAGE, 1), Buffer.from([slip.EOF])]));
+  assert.deepEqual(got, [16384]);
+  assert.equal(netv21.parse(Buffer.alloc(16384)), null);
+  assert.ok(netv21.parse(Buffer.alloc(16383)));
+  // one byte more and the frame is abandoned: its end byte delivers nothing
+  d.push(Buffer.concat([Buffer.from([slip.BOF]), Buffer.alloc(slip.MAX_MESSAGE + 1, 1), Buffer.from([slip.EOF])]));
+  assert.deepEqual(got, [16384]);
+  // escaped bytes count like any other: a stream of them with no end byte does not grow without limit
+  const escaped = Buffer.alloc(2 * (slip.MAX_MESSAGE + 10));
+  for (let i = 0; i < escaped.length; i += 2) { escaped[i] = slip.ESC; escaped[i + 1] = 0x5d; }
+  d.push(Buffer.from([slip.BOF]));
+  d.push(escaped);
+  assert.equal(d.buf, null, 'the frame was abandoned');
+  d.push(Buffer.from([slip.EOF]));
+  assert.deepEqual(got, [16384]);
+  // the next frame is read as usual
+  d.push(slip.encode(Buffer.from([1, 2, 3])));
+  assert.deepEqual(got, [16384, 3]);
+});
+
+test('a received NETv2 message is at most 63 bytes', () => {
+  const reply = (n) => netv2.build({ src: 0, dst: 0xfe, token: 1, status: 0x40, cmd: 0x0d, payload: Buffer.alloc(n) });
+  assert.equal(reply(56).length, 63);
+  assert.ok(netv2.parse(reply(56)));
+  assert.equal(netv2.parse(reply(57)), null, '64 bytes');
+  // a size byte above the largest payload, with the length and checksum to match
+  const long = Buffer.alloc(7 + 200);
+  long[0] = 0; long[1] = 0xfe; long[2] = 1; long[3] = 200; long[4] = 0x40; long[5] = 0x0d;
+  long[long.length - 1] = netv2.checksum(long, long.length - 1);
+  assert.equal(netv2.parse(long), null);
+  assert.equal(netv2.parse(Buffer.alloc(6)), null);
+});
+
 test('frames are told apart by their own length fields', () => {
   assert.equal(classify(netv2.build({ dst: 1, token: 3, cmd: 0x20 })).protocol, 'netv2');
   assert.equal(classify(netv21.build({ dst: 0, token: 3, group: 0, cmd: 2 })).protocol, 'netv21');
@@ -59,9 +96,11 @@ test('overlapping parses prefer the only interpretation addressed to the control
     assert.equal(result.protocol, 'netv2');
     assert.equal(result.isEvent, true);
   }
-  // This NETv21 frame also has a valid NETv2 length and XOR.
+  // A NETv21 reply to the controller with a checksum has the XOR of a NETv2 message, and the length to match
+  // its fourth byte only at 261 bytes: too long for a NETv2 message, so it is never taken for one.
   const reply = netv21.build({ flags: 0x40, src: 1, dst: 0xfe, token: 2, status: 0x40, group: 0, cmd: 2, payload: Buffer.alloc(251) });
-  assert.ok(netv2.parse(reply));
+  assert.equal(reply.length, 7 + reply[3]);
+  assert.equal(netv2.parse(reply), null);
   assert.equal(classify(reply, 'netv2').protocol, 'netv21');
 });
 
@@ -85,7 +124,14 @@ test('Ethernet-module echo and status replies parse', () => {
   assert.equal(e.connection, 'tcp');
   assert.equal(e.device, 'Device1');
   assert.equal(parseEcho('A0.1.2.3.4.5/2101/NS*I_/**/o/d').connection, 'closed');
-  assert.deepEqual(parseStatus('A192.0.2.90/37150/0/8192'), { peerIp: '192.0.2.90', peerPort: 37150 });
+  // only C in that place means a connection is open: no other character keeps a unit from being asked what it is
+  for (const c of ['U', 'O', '*', 'c', 'X']) assert.equal(parseEcho(`A0.1.2.3.4.5/2101/NS*I${c}/**/o/d`).connection, 'closed', c);
+  // shorter replies and a module in its loader carry no connection state
+  assert.equal(parseEcho('A0.1.2.3.4.5/2101/NS*IC').connection, 'closed');
+  assert.equal(parseEcho('A0.1.2.3.4.5/2101/LS*IC/**/o/d').connection, 'closed');
+  assert.equal(parseEcho('A0.1.2.3.4.5/2101/LS*IC/**/o/d').firmwareMode, 'loader');
+  // the status reply: its first field is the address that holds the data connection
+  assert.deepEqual(parseStatus('A192.0.2.90/37150/0/8192'), { peerIp: '192.0.2.90' });
 });
 
 test('echo finds a module answering on its command port', async () => {

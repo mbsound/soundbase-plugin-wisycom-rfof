@@ -84,7 +84,7 @@ export async function matfUnit({ configured, detected, wavelengths = [1310, 1310
     });
     return Buffer.concat(parts);
   };
-  const plHost = netv21AntennaHandler(antennas);
+  const plHost = netv21AntennaHandler(antennas, { beginEnd: true });
   // alarms: { addr, type, code, index, active, count }, each answered with a state byte and a four-byte time
   const record = (a, withType) => Buffer.from([...(withType ? [a.type] : []), a.code, a.index, 1 | (a.active ? 2 : 0) | ((a.count ?? 0) << 2), 0, 0, 0, 0]);
   const alarm = (req) => {
@@ -95,7 +95,8 @@ export async function matfUnit({ configured, detected, wavelengths = [1310, 1310
     if (req.cmd === 6) {
       const [type, code, index] = req.payload;
       const i = alarms.findIndex((a) => a.addr === req.dst && a.type === type && a.code === code && a.index === index);
-      // a reset alarm that is no longer active leaves the list
+      // this stand-in's own reaction, so the reset can be tried: an alarm that is no longer active leaves its
+      // list, an active one has its count cleared. What a real unit does with a reset is not known.
       if (i >= 0 && !alarms[i].active) alarms.splice(i, 1);
       else if (i >= 0) alarms[i].count = 0;
       return Buffer.alloc(0);

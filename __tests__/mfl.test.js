@@ -8,11 +8,19 @@ import { layoutFor } from '../driver/layouts.js';
 import { MflDevice, MODELS, cardMeters } from '../driver/netv2/mfl/index.js';
 import {
   CMD, LINK, parseStatusExt, parseCardStatus, parseConfig, parseFanStatus, versionAtLeast, bandPassModelType, parseBpfInfo,
-  describeError, errorLines, ERROR_TEXT,
+  describeError, errorLines, ERROR_TEXT, parseName, parseTemperatures,
 } from '../driver/netv2/mfl/protocol.js';
 import { startMflFake } from '../driver/fake/mfl-fake.js';
 
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+/** Waits until `cond()` is true, looking every few ms; fails when it is still false after `ms`. */
+async function until(cond, what, ms = 3000) {
+  const end = Date.now() + ms;
+  while (!(await cond())) {
+    if (Date.now() > end) assert.fail(`timed out waiting for ${what}`);
+    await delay(10);
+  }
+}
 const SAVE_MS = 40;
 const status400 = (p, re = /./) => assert.rejects(p, (e) => e.status === 400 && re.test(e.message));
 const model = (id) => MODELS.find((m) => m.id === id);
@@ -76,7 +84,7 @@ test('MFL refresh reports names, card settings and chassis state', async () => {
     assert.equal(s[1].wavelength, 1310);
     assert.equal(s[2].cardType, 'RX');
     assert.equal(s[2].optPwrCorr, false);
-    assert.equal(s[2].filter, undefined);
+    assert.equal(s[2].filter, null, 'a receiver card has no filter');
     assert.equal(s[3].cardType, 'Empty');
     const u = t.last('x.wisycom-rfof.unit');
     assert.equal(u.temperature, 31);
@@ -308,7 +316,7 @@ test('MFLC: fan and power modules as device properties', async () => {
     assert.equal(u.status_primaryPresent, true);
     assert.equal(u.status_powerModuleDataValid, true);
     const s = t.last('x.wisycom-rfof.settings').channels;
-    assert.equal(s[2].laserCurrent, undefined); // status arrives with the meters
+    assert.equal(s[2].laserCurrent, null); // status arrives with the meters
     const props = t.dev.properties();
     assert.ok(props.some((p) => p.id === 'fan1' && p.access === 'readOnly'));
     assert.ok(props.some((p) => p.id === 'laserCurrent'));
@@ -627,13 +635,37 @@ test('the overload light is lit at exactly +10', () => {
   assert.equal(cardMeters({ on: true, rfLevel: 10.01 }).afPeak, false);
 });
 
-test('error codes: line format `[XX] - text.`, a bare number for a code with no description', () => {
+test('error codes: line format `[XX] - text.`, the unit\'s own alarms named per model, an empty text for a code with none', () => {
   assert.equal(Object.keys(ERROR_TEXT).length, 142);
   assert.equal(describeError(0x0c), '[0C] - Power supply alarm.');
   assert.equal(describeError(0x2c), '[2C] - Antenna mismatch!\nHigh SWR on Tx out.');
   assert.equal(describeError(0xff), '[FF] - Error code not valid.');
-  assert.equal(describeError(0x77), '[77]');
+  assert.equal(describeError(0x77), '[77] - .', 'a code with no text keeps the line format');
+  assert.equal(describeError(0x77, 'mflc'), '[77] - .');
   assert.deepEqual(errorLines([0x26, 0x0c]), ['[0C] - Power supply alarm.'], 'code 38 is not shown');
+  // the alarms of the unit itself
+  assert.equal(describeError(0xc0, 'mfl'), '[C0] - Optical power overload. Damage may occur.');
+  assert.equal(describeError(0xc0, 'mflc'), '[C0] - Optical power overload. Damage may occur.');
+  assert.equal(describeError(0xc1, 'mflc'), '[C1] - Communication timeout with power module.');
+  assert.equal(describeError(0xc2, 'mflc'), '[C2] - Fan alarm on power module.');
+  assert.equal(describeError(0xc3, 'mflc'), '[C3] - Temperature alarm on power module.');
+  assert.equal(describeError(0xc1, 'mfl'), '[C1] - .', 'the MFL has the optical overload alarm only');
+  assert.deepEqual(errorLines([0xc0, 0xc3], 'mflc'), ['[C0] - Optical power overload. Damage may occur.', '[C3] - Temperature alarm on power module.']);
+});
+
+test('errors: an alarm of the unit itself is shown with its text, on a card and on the chassis', async () => {
+  const t = await boot({ variant: 'mflc', slots: ['RX', 'TX', null, null] });
+  try {
+    await t.dev.refresh();
+    t.unit.card(0).errors = [0xc0];
+    t.unit.state.errors = [0xc2];
+    await until(async () => {
+      await t.dev.pollStatus();
+      return t.dev.settings[1].errors !== null && t.dev.unit.errors !== null;
+    }, 'the card\'s and the chassis\'s errors');
+    assert.equal(t.dev.settings[1].errors, '[C0] - Optical power overload. Damage may occur.');
+    assert.equal(t.dev.unit.errors, '[C2] - Fan alarm on power module.');
+  } finally { await t.done(); }
 });
 
 test('errors: a card whose status says errors are pending is asked for them, and its alarm shows them', async () => {
@@ -648,16 +680,17 @@ test('errors: a card whose status says errors are pending is asked for them, and
     const asks = t.unit.log.filter((r) => r.cmd === CMD.ERRORS);
     assert.deepEqual(asks.map((r) => [r.dst, r.payload.length]), [[1, 0]], 'only the card with errors pending is asked');
     const s = t.dev.settings[1];
-    assert.equal(s.errors, '[0C] - Power supply alarm. [77]');
+    assert.equal(s.errors, '[0C] - Power supply alarm. [77] - .');
     assert.equal(s.hasErrors, true);
     assert.equal(t.dev.settings[2].hasErrors, false);
     assert.ok(t.dev.properties().some((p) => p.id === 'errors' && p.scope === 'channel' && p.access === 'readOnly'));
-    // the codes are held until the unit lists others
+    // the driver keeps the codes it read last: it reads again only when a status says errors are pending
+    // (that this stand-in drops its pending flag with an empty list is its own behaviour, not a known one of the units)
     t.unit.card(0).errors = [];
     await delay(1050);
     await t.dev.pollStatus();
     await delay(80);
-    assert.equal(t.dev.settings[1].errors, '[0C] - Power supply alarm. [77]');
+    assert.equal(t.dev.settings[1].errors, '[0C] - Power supply alarm. [77] - .');
     t.unit.card(0).errors = [0x10];
     await t.dev.pollStatus();
     await delay(80);
@@ -977,16 +1010,40 @@ test('power module: readings only when it is supported, enabled and in touch; th
   } finally { await t.done(); }
 });
 
-test('failsafe is a transmitter setting: a receiver is not asked and not written', async () => {
+test('failsafe: every card has the switch; a transmitter is asked for it, a receiver is written and its answer kept', async () => {
   const t = await boot({ slots: ['TX', 'RX', null, null] });
   try {
     await t.dev.refresh();
-    assert.ok(!t.unit.log.some((r) => r.dst === 2 && r.cmd === CMD.LINK && r.payload[0] === LINK.FAILSAFE));
-    assert.ok(t.unit.log.some((r) => r.dst === 1 && r.cmd === CMD.LINK && r.payload[0] === LINK.FAILSAFE));
-    assert.equal('failsafe' in t.dev.settings[2], false);
+    const isFailsafe = (dst, write) => (r) => r.dst === dst && r.cmd === CMD.LINK && r.payload[0] === LINK.FAILSAFE && (r.payload.length > 1) === write;
+    assert.ok(t.unit.log.some(isFailsafe(1, false)), 'the transmitter card is asked');
+    assert.ok(!t.unit.log.some(isFailsafe(2, false)), 'the receiver card is not asked');
     assert.equal(t.dev.settings[1].failsafe, false);
-    assert.deepEqual(t.dev.properties().find((p) => p.id === 'failsafe').visibleWhen, { property: 'cardType', in: ['TX'] });
-    await status400(t.dev.set({ propertyId: 'failsafe', channelIndex: 2, value: true }), /TX cards only/);
+    assert.equal(t.dev.settings[2].failsafe, null, 'not known on a receiver until it is set');
+    assert.deepEqual(t.dev.properties().find((p) => p.id === 'failsafe').visibleWhen, { property: 'cardType', in: ['RX', 'TX'] });
+    // the receiver card takes the write, and its answer to it is what is shown
+    await t.dev.set({ propertyId: 'failsafe', channelIndex: 2, value: true });
+    assert.deepEqual([...t.unit.log.filter(isFailsafe(2, true)).at(-1).payload], [LINK.FAILSAFE, 1]);
+    assert.equal(t.unit.card(1).failsafe, true);
+    assert.equal(t.last(SETTINGS).channels[2].failsafe, true);
+    assert.ok(!t.unit.log.some(isFailsafe(2, false)), 'still not asked');
+    await t.dev.refresh();
+    assert.equal(t.dev.settings[2].failsafe, true, 'kept over a refresh');
+    await t.dev.set({ propertyId: 'failsafe', channelIndex: 2, value: false });
+    assert.equal(t.unit.card(1).failsafe, false);
+    assert.equal(t.last(SETTINGS).channels[2].failsafe, false);
+    // the transmitter as before
+    await t.dev.set({ propertyId: 'failsafe', channelIndex: 1, value: true });
+    assert.equal(t.last(SETTINGS).channels[1].failsafe, true);
+    // like every setting but on / off and the name, only while the card is on
+    await t.dev.set({ propertyId: 'on', channelIndex: 2, value: false });
+    await status400(t.dev.set({ propertyId: 'failsafe', channelIndex: 2, value: true }), /is off/);
+    assert.equal(t.unit.card(1).failsafe, false);
+    // a card put in the slot later starts unknown again
+    t.unit.setSlot(1, 'TX');
+    await t.dev.refresh();
+    t.unit.setSlot(1, 'RX');
+    await t.dev.refresh();
+    assert.equal(t.dev.settings[2].failsafe, null);
   } finally { await t.done(); }
 });
 
@@ -1001,9 +1058,12 @@ test('filters are named by their pass band, the tunable one TUNABLE, and the car
     assert.equal(t.dev.properties().find((p) => p.id === 'bandPassFreq').label, 'Tunable filter centre frequency');
     await t.dev.set({ propertyId: 'filter', channelIndex: 1, value: 'TUNABLE' });
     await t.dev.set({ propertyId: 'bandPassFreq', channelIndex: 1, value: 600 });
-    const bw = t.dev.cards[0].bpf.bandwidth;
+    // a board with a tunable filter only (the unit's default) states its bandwidth with its other data
+    assert.equal(t.dev.cards[0].bpfType, 0);
+    const bw = t.unit.card(0).bandwidth;
     const low = 600 - Math.trunc(bw / 2);
     assert.equal(s().band, `${low}-${low + bw} MHz`, 'half a bandwidth below the tuned frequency, one bandwidth wide');
+    assert.ok(!t.unit.log.some((r) => r.cmd === CMD.LINK && r.payload[0] === LINK.TUN_FILTER_BANDWIDTH), 'such a board is not asked for a bandwidth');
     await t.dev.set({ propertyId: 'filter', channelIndex: 1, value: 'EXTERNAL' });
     assert.equal(s().band, 'EXTERNAL');
     assert.equal(s().pawShown, false, 'a transmit card has no amplifier output figure');
@@ -1032,4 +1092,244 @@ test('a receiver card feeding an amplifier shows what a PAW puts out at its gain
     await t.dev.set({ propertyId: 'booster', channelIndex: 1, value: false });
     assert.equal(s().pawShown, false);
   } finally { await t.done(); }
+});
+
+// ---------------------------------------------------------------- corrections
+
+test('tunable filter of a board with fixed filters: the band comes from the bandwidth the card gives where it is tuned', async () => {
+  const t = await boot({ slots: ['TX', null, null, null] });
+  try {
+    t.unit.card(0).fixedFilters = [{ code: 4, min: 470, max: 530 }]; // a TBF04
+    t.unit.card(0).bandwidth = 40; // what the board's data says; not what the band is worked out from
+    t.unit.card(0).tunBandwidth = 24;
+    t.unit.card(0).filter = 0;
+    await t.dev.refresh();
+    const s = () => t.last(SETTINGS).channels[1];
+    assert.equal(t.dev.cards[0].bpfType, 1);
+    const asked = t.unit.log.filter((r) => r.dst === 1 && r.cmd === CMD.LINK && r.payload[0] === LINK.TUN_FILTER_BANDWIDTH);
+    assert.ok(asked.length >= 1 && asked.every((r) => r.payload.length === 1), 'asked with the sub-command alone');
+    assert.equal(s().band, '588-612 MHz', '600 - 24 / 2, 24 wide');
+    // the board's long reply (its count of fixed filters, then a ten-character name) is taken whole
+    const info = t.unit.log.find((r) => r.dst === 1 && r.cmd === CMD.LINK && r.payload[0] === LINK.BPF_INFO);
+    assert.ok(info);
+    assert.equal(t.dev.cards[0].bpf.fixedFilters, 1);
+    // a bandwidth that is not above zero gives no band to state: the filter's name stands
+    t.unit.card(0).tunBandwidth = 0;
+    await t.dev.refresh();
+    assert.equal(s().band, 'TUNABLE');
+    // on another filter the bandwidth is not asked for
+    t.unit.card(0).filter = 1;
+    t.unit.log.length = 0;
+    await t.dev.refresh();
+    assert.ok(!t.unit.log.some((r) => r.cmd === CMD.LINK && r.payload[0] === LINK.TUN_FILTER_BANDWIDTH));
+  } finally { await t.done(); }
+});
+
+test('a slot that is emptied, or takes the other kind of card, keeps nothing of the card that was in it', async () => {
+  const t = await boot({ variant: 'mflc', slots: ['RX', 'TX', null, null] });
+  try {
+    await t.dev.refresh();
+    t.unit.card(0).errors = [0x0c];
+    t.unit.card(0).alarms = 0x01; // optical power lost
+    t.unit.card(0).booster = true;
+    await until(async () => { await t.dev.pollStatus(); return t.dev.settings[1].hasErrors === true; }, 'the card\'s errors');
+    await t.dev.refresh();
+    // the host merges each report of a channel into what it had: do the same here
+    const merged = {};
+    for (const v of t.all(SETTINGS)) for (const [n, c] of Object.entries(v.channels)) merged[n] = { ...(merged[n] ?? {}), ...c };
+    assert.equal(merged[1].opticalPowerLost, true);
+    assert.equal(merged[1].boosterAvailable, true);
+    t.unit.setSlot(0, null);
+    await t.dev.refresh();
+    for (const [n, c] of Object.entries(t.last(SETTINGS).channels)) merged[n] = { ...(merged[n] ?? {}), ...c };
+    const e = merged[1];
+    assert.equal(e.cardType, 'Empty');
+    assert.deepEqual([e.hasErrors, e.errors, e.boosterAvailable, e.booster, e.opticalPowerLost, e.alarmRed, e.pawShown, e.bandShown, e.mode, e.on],
+      [false, null, false, null, null, null, false, false, null, null]);
+    for (const [k, v] of Object.entries(e)) {
+      if (k !== 'cardType') assert.ok(v === null || v === false, `${k} is cleared on an empty slot (${v})`);
+    }
+    // a card fitted afterwards does not take over the errors of the one that was there
+    t.unit.setSlot(0, 'TX');
+    await t.dev.refresh();
+    assert.equal(t.dev.settings[1].cardType, 'TX');
+    assert.deepEqual([t.dev.settings[1].hasErrors, t.dev.settings[1].errors], [false, null]);
+    for (const [n, c] of Object.entries(t.last(SETTINGS).channels)) merged[n] = { ...(merged[n] ?? {}), ...c };
+    assert.deepEqual([merged[1].optPwrCorr, merged[1].opticalPowerLost, merged[1].pawText], [null, null, null], 'nothing of the receive card is left');
+  } finally { await t.done(); }
+});
+
+test('a value that is not one the setting takes is refused and nothing is written', async () => {
+  const t = await boot({ slots: ['TX', 'RX', null, null], boosterOnRx: true });
+  try {
+    await t.dev.refresh();
+    t.unit.card(0).gain = 5;
+    t.unit.card(0).mode = 0;
+    const writes = () => t.unit.log.filter((r) => (r.cmd === CMD.LINK && r.payload.length > 1 && r.payload[0] !== LINK.FIXED_FILTER_INFO)
+      || ((r.cmd === CMD.NAME || r.cmd === CMD.LOCK) && r.payload.length > 0) || (r.cmd === CMD.ALARM && r.payload.length > 2)).length;
+    t.unit.log.length = 0;
+    for (const value of ['', null, undefined, true, 99, -1, 1.5, 'nonsense', {}]) {
+      await status400(t.dev.set({ propertyId: 'mode', channelIndex: 1, value }), /mode has no value/);
+      await status400(t.dev.set({ propertyId: 'gainMode', channelIndex: 1, value }), /gain mode has no value/);
+    }
+    for (const value of ['', ' ', null, undefined, true, false, 'abc', NaN, Infinity, {}, []]) {
+      await status400(t.dev.set({ propertyId: 'gain', channelIndex: 1, value }), /gain must be a number/);
+      await status400(t.dev.set({ propertyId: 'extFilterAtt', channelIndex: 1, value }), /attenuation must be a number/);
+      await status400(t.dev.set({ propertyId: 'bandPassFreq', channelIndex: 1, value }), /frequency must be a number/);
+    }
+    for (const value of ['', null, undefined, 'yes', 2, {}, 'no']) {
+      await status400(t.dev.set({ propertyId: 'on', channelIndex: 1, value }), /must be on or off/);
+      await status400(t.dev.set({ propertyId: 'failsafe', channelIndex: 1, value }), /must be on or off/);
+      await status400(t.dev.set({ propertyId: 'booster', channelIndex: 1, value }), /must be on or off/);
+      await status400(t.dev.set({ propertyId: 'optPwrCorr', channelIndex: 2, value }), /must be on or off/);
+      await status400(t.dev.set({ propertyId: 'remoteLock', value }), /must be on or off/);
+      await status400(t.dev.set({ propertyId: 'highOpticalPowerAlarm', value }), /must be on or off/);
+    }
+    for (const value of [null, undefined, 5, true, {}]) {
+      await status400(t.dev.set({ propertyId: 'channelName', channelIndex: 1, value }), /must be text/);
+      await status400(t.dev.set({ propertyId: 'deviceName', value }), /must be text/);
+    }
+    for (const value of ['', null, true, 'nonsense', 99]) {
+      await status400(t.dev.set({ propertyId: 'filter', channelIndex: 1, value }), /no filter/);
+    }
+    assert.equal(writes(), 0, 'no write reached the unit');
+    assert.deepEqual([t.unit.card(0).on, t.unit.card(0).mode, t.unit.card(0).gain, t.unit.card(0).gainMode], [true, 0, 5, 0]);
+    assert.equal(t.unit.state.name, 'MFL');
+    // the values a setting does take still go through: a name, a number in the list, text that is a number
+    await t.dev.set({ propertyId: 'mode', channelIndex: 1, value: 1 });
+    assert.equal(t.unit.card(0).mode, 1);
+    await t.dev.set({ propertyId: 'mode', channelIndex: 1, value: 'ANT' });
+    assert.equal(t.unit.card(0).mode, 0);
+    await t.dev.set({ propertyId: 'gain', channelIndex: 1, value: '2.5' });
+    assert.equal(t.unit.card(0).gain, 2.5);
+    await t.dev.set({ propertyId: 'on', channelIndex: 1, value: 'off' });
+    assert.equal(t.unit.card(0).on, false);
+  } finally { await t.done(); }
+});
+
+test('gain: in a fixed gain mode the card shows the gain that mode stands for, and no amplifier figure', async () => {
+  const t = await boot({ slots: ['RX', 'TX', null, null], boosterOnRx: true });
+  try {
+    t.unit.card(0).gain = 3;
+    await t.dev.refresh();
+    const s = () => t.last(SETTINGS).channels[1];
+    assert.equal(s().gain, 3, 'Manual: the gain setting');
+    for (const [mode, gain] of [['Low noise', 6], ['Normal', 0], ['High IP3', -6]]) {
+      await t.dev.set({ propertyId: 'gainMode', channelIndex: 1, value: mode });
+      assert.deepEqual([s().gainMode, s().gain], [mode, gain]);
+      assert.equal(t.unit.card(0).gain, 3, 'the gain setting itself is left alone');
+    }
+    // feeding an amplifier in an IFB mode: a figure only for a gain that is set (Manual)
+    t.unit.card(0).mode = 1;
+    t.unit.card(0).booster = true;
+    t.unit.card(0).gainMode = 2;
+    await t.dev.refresh();
+    assert.deepEqual([s().gainMode, s().gain, s().pawShown, s().pawText], ['Normal', 0, false, null]);
+    t.unit.card(0).gainMode = 0;
+    await t.dev.refresh();
+    assert.deepEqual([s().gain, s().pawShown, s().pawText], [3, true, '200 mW']);
+    // a gain mode the driver has no name for: no gain is made up
+    t.unit.card(0).gainMode = 9;
+    await t.dev.refresh();
+    assert.deepEqual([s().gainMode, s().gain, s().pawShown], ['9', null, false]);
+  } finally { await t.done(); }
+});
+
+test('open: the unit password goes with the Open; a refused Open and an unread firmware version stop there', async () => {
+  const open = async (fake, password) => {
+    const unit = await startMflFake(fake);
+    const link = new Link({ host: '127.0.0.1', port: unit.port, timeoutMs: 300, tries: 1 });
+    await link.connect();
+    const dev = new MflDevice({ link, model: model('mfl'), report: () => {}, saveDelayMs: SAVE_MS, ...(password === undefined ? {} : { password }) });
+    const done = async () => { await dev.close(); link.close(); await unit.close(); };
+    return { unit, dev, done };
+  };
+  const opens = (unit) => unit.log.filter((r) => r.dst === 0 && r.cmd === CMD.OPEN).map((r) => r.payload.toString('latin1'));
+  // no password: an Open with nothing in it
+  let t = await open({});
+  try { await t.dev.open(); assert.deepEqual(opens(t.unit), ['']); } finally { await t.done(); }
+  // the password, as its characters
+  t = await open({ password: 'abc123' }, 'abc123');
+  try { await t.dev.open(); assert.deepEqual(opens(t.unit), ['abc123']); await t.dev.refresh(); } finally { await t.done(); }
+  // a unit that refuses the Open is not driven
+  t = await open({ password: 'abc123' }, 'other');
+  try {
+    await assert.rejects(t.dev.open(), /refused to open a session \(check the Unit password device setting\)/);
+    assert.ok(!t.unit.log.some((r) => r.cmd === CMD.APP_VERSION || r.cmd === CMD.CONFIG), 'nothing more is asked');
+  } finally { await t.done(); }
+  t = await open({ password: 'abc123' });
+  try { await assert.rejects(t.dev.open(), /refused to open a session:/); } finally { await t.done(); }
+  // a unit that does not give its firmware version is not driven either
+  t = await open({ answersVersion: false });
+  try {
+    await assert.rejects(t.dev.open(), /did not report its firmware version/);
+    assert.ok(!t.unit.log.some((r) => r.cmd === CMD.CONFIG || r.cmd === CMD.STATUS_EXT));
+  } finally { await t.done(); }
+});
+
+test('names: the whole field is read, anything unprintable as a blank; a short reply is no name', () => {
+  const field = (s) => Buffer.from(s.padEnd(12, '\0'), 'latin1');
+  assert.equal(parseName(field('MFL')), 'MFL');
+  assert.equal(parseName(field('AB\0CD')), 'AB CD', 'a NUL inside the name does not end it');
+  assert.equal(parseName(field('A\x01B\xffC')), 'A B C');
+  assert.equal(parseName(field('  LEAD')), '  LEAD', 'only trailing blanks go');
+  assert.equal(parseName(Buffer.alloc(12)), '');
+  assert.equal(parseName(Buffer.from('SHORT', 'latin1')), null);
+  assert.equal(parseName(Buffer.concat([field('TWELVE CHARS'), Buffer.from('XYZ')])), 'TWELVE CHARS');
+});
+
+test('MFLC: fan temperatures are the module\'s own; power module settings only while it is enabled and in touch', async () => {
+  assert.deepEqual(parseTemperatures('mflc', Buffer.from([31, 34, 35, 0x80, 0x80, 28, 33])), { main: 31, slots: [34, 35, null, null] });
+  // fan module not fitted: no temperatures from anywhere else
+  let t = await boot({ variant: 'mflc' });
+  try {
+    t.unit.state.fanConnected = false;
+    await t.dev.refresh();
+    const u = t.last(UNIT);
+    assert.deepEqual([u.fanModuleConnected, u.fanTempIn, u.fanTempOut], [false, null, null]);
+    assert.ok(!t.unit.log.some((r) => r.dst === 9));
+  } finally { await t.done(); }
+  // fitted and in touch: the module's readings
+  t = await boot({ variant: 'mflc' });
+  try {
+    await t.dev.refresh();
+    assert.deepEqual([t.last(UNIT).fanTempIn, t.last(UNIT).fanTempOut], [27, 39]);
+    assert.deepEqual([t.last(UNIT).extOutSel, t.last(UNIT).shareLithium, t.last(UNIT).fitted_ext], ['Primary', true, true]);
+    // power module switched off: it is not asked, and nothing of it is shown
+    t.unit.state.powerModuleEnabled = false;
+    t.unit.log.length = 0;
+    await t.dev.refresh();
+    const u = t.last(UNIT);
+    assert.ok(!t.unit.log.some((r) => r.dst === 10), 'the module is left alone');
+    assert.deepEqual([u.powerModuleEnabled, u.extOutSel, u.leadOutSel, u.shareLithium, u.fitted_ext, u.fitted_lithium1, u.supply_v24, u.powerTemperature],
+      [false, null, null, null, null, null, null, null]);
+  } finally { await t.done(); }
+});
+
+test('MFL: no external DC voltage is shown for a reading that is not above zero', async () => {
+  const t = await boot({});
+  try {
+    await t.dev.refresh();
+    assert.equal(t.last(UNIT).voltage_extDc, 24.1);
+    t.unit.state.voltages[0] = 0;
+    await t.dev.refresh();
+    assert.equal(t.last(UNIT).voltage_extDc, null);
+    assert.equal(t.last(UNIT).voltage_pos12, 12.2);
+  } finally { await t.done(); }
+});
+
+test('internal filters are named by a pass band; no tuning range is stated when no card has a tunable filter', async () => {
+  // a configuration that does not carry the pass bands: the model's usual ones
+  const link = { on() {}, off() {} };
+  const dev = new MflDevice({ link, model: model('mfl'), report: () => {} });
+  dev.config = parseConfig(Buffer.from([1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]));
+  dev.cards[0] = { slot: 0, present: true, type: 'TX', bandPass: false };
+  const props = dev.properties();
+  assert.deepEqual(props.find((p) => p.id === 'filter').value.options, ['150 - 840 MHz', '470 - 840 MHz', 'EXTERNAL']);
+  const bp = props.find((p) => p.id === 'bandPassFreq').value;
+  assert.deepEqual([bp.type, bp.unit, bp.step, 'min' in bp, 'max' in bp], ['number', 'MHz', 1, false, false]);
+});
+
+test('products: what the driver reports per channel is a name and meters', () => {
+  for (const m of MODELS) assert.deepEqual(m.capabilities, { name: true, meters: true });
 });

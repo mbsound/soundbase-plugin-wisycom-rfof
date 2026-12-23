@@ -139,8 +139,9 @@ export async function relistAntennas(ip, port, link, hostModel) {
 /** True for a unit found behind another one at the same IP. */
 const behind = (u, base) => u.port !== base || u.busId !== undefined || (u.chainIndex ?? 1) > 1 || !!u.slot;
 
-const deviceId = (ip, port, base, address, busId, input) =>
-  (port === base ? `net:${ip}` : `net:${ip}:${port}`) + (address && address !== 1 ? `@${address}` : '')
+// the data port is part of the id whenever it is not the usual one, so the unit is opened on the port it was found on
+const deviceId = (ip, port, address, busId, input) =>
+  (port === DEFAULT_PORT ? `net:${ip}` : `net:${ip}:${port}`) + (address && address !== 1 ? `@${address}` : '')
   + (busId !== undefined ? `~${busIdHex(busId)}` : '')
   // the input is part of the id only when the same bus id is listed on more than one input
   + (busId !== undefined && input !== undefined ? `@${input}` : '');
@@ -157,7 +158,7 @@ const usbProbing = new Set();
 export function discoveryEntry(ip, u, base, label, { ambiguous = false } = {}) {
   const input = ambiguous && u.busId !== undefined ? u.input : undefined;
   return {
-    id: deviceId(ip, u.port, base, u.address, u.busId, input),
+    id: deviceId(ip, u.port, u.address, u.busId, input),
     name: u.busId !== undefined ? `${u.model.name} on ${label} input ${u.where ?? `${u.input}${u.side}`}`
       : u.slot ? `${u.model.name} ${label} slot ${u.slot}`
       : u.chainIndex > 1 ? `${u.model.name} ${label} #${u.chainIndex}` : `${u.model.name} ${label}`,
@@ -220,7 +221,8 @@ class WisycomMonitoringAdapter {
     this.serialPath = cfg.serialPath || device.transport?.path || usbId?.[1] || null;
     this.password = typeof cfg.password === 'string' ? cfg.password : '';
     this.host = cfg.host || device.transport?.host || fromId[1] || '';
-    this.port = num(cfg.port, device.transport?.port ?? num(fromId[2], DEFAULT_PORT));
+    // a port carried in the id is the one the unit was found on; otherwise the Data port setting, else the usual port
+    this.port = fromId[2] ? Number(fromId[2]) : num(cfg.port, device.transport?.port ?? DEFAULT_PORT);
     // a simulated unit: connect to the simulator itself, whatever address it is shown at
     this.simKey = /^sim:(.+)$/.exec(String(device.id ?? ''))?.[1] ?? null;
     this.simulated = this.simKey !== null;
@@ -339,7 +341,7 @@ class WisycomMonitoringAdapter {
     }
     // the unit has opened: its pairing is kept for the next connection
     if (this.bluetooth && !bluetooth().remember(this.link)) {
-      warnings.push({ id: 'bluetooth-pairing-not-kept', severity: 'warning', message: 'This plugin has no folder to keep the pairing in: the connection will have to be approved on the unit again after SoundBase restarts.' });
+      warnings.push({ id: 'bluetooth-pairing-not-kept', severity: 'warning', message: 'The pairing could not be kept in this plugin\'s folder: the connection will have to be approved on the unit again after SoundBase restarts.' });
     }
     if (warnings.length) this.onWarnings?.(warnings);
     await this.unit.refresh();
@@ -375,9 +377,11 @@ class WisycomMonitoringAdapter {
         ? `${this.serialPath} is in use by another application (one controller at a time).`
         : `cannot open ${this.serialPath} (${err.message}). Is the unit plugged in?`;
     }
-    const st = await tibbo.status(this.host).catch(() => null);
-    if (st?.peerIp && st.peerIp !== '0.0.0.0') {
-      return `${this.host} is controlled by another application at ${st.peerIp}. ` +
+    // the unit's network module says whether its data connection is taken, and names the address that holds it
+    const seen = await tibbo.echo({ targets: [this.host], broadcast: false, timeoutMs: 400 }).catch(() => []);
+    if (seen.find((r) => r.ip === this.host)?.connection === 'tcp') {
+      const st = await tibbo.status(this.host).catch(() => null);
+      return `${this.host} is controlled by another application${st?.peerIp ? ` at ${st.peerIp}` : ''}. ` +
         'Close it there, or add the unit only once (one controller at a time).';
     }
     return `cannot connect to ${this.host}:${this.port} (${err.message})`;
@@ -390,9 +394,10 @@ class WisycomMonitoringAdapter {
       await this.#run('refresh', () => this.unit.refresh());
       // a finished antenna scan changes the host's antenna list: read it again over this connection,
       // since discovery does not open a unit this plugin is already connected to
-      if (this.unit.takeScanFinished?.() && this.host) await relistAntennas(this.host, this.port, this.link, this.model);
+      if (this.unit?.takeScanFinished?.() && this.host) await relistAntennas(this.host, this.port, this.link, this.model);
     } catch (err) {
-      if (!this.link?.connected) this.onFatal?.(err);
+      // a refresh cut short by close() is not a lost unit: nothing is reported once this device has been closed
+      if (this.unit && !this.link?.connected) this.onFatal?.(err);
     } finally {
       this.refreshing = false;
     }
@@ -430,7 +435,8 @@ class WisycomMonitoringAdapter {
     if (this.link) {
       try { await this.unit?.close?.(); } catch {}
       // the unit's session is closed only by its last user: other devices may still be working through it
-      const netv21 = speaksNetv21(this.model);
+      // (a device reached through a unit that speaks this command set closes that unit's session when it is the last)
+      const netv21 = speaksNetv21(this.model) || this.link.protocol === 'netv21';
       if (netv21 && pool.users(this.link) <= 1 && this.link.connected) {
         try { await this.link.netv21(0, GROUP.SYSTEM, SYSTEM.CLOSE, null, { tries: 1, timeoutMs: 300 }); } catch {}
       }

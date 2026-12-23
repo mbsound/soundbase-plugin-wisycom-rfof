@@ -1,5 +1,7 @@
-// Both formats can parse the same bytes. Prefer the interpretation addressed
-// to the controller when only one has that destination; otherwise use context.
+// Both formats can parse the same bytes. A connection reads what arrives in the
+// command set it speaks (driver/link.js); classify() is for a connection nothing
+// has been sent on yet: it prefers the interpretation addressed to the controller
+// when only one has that destination, and otherwise the caller's preference.
 
 import * as netv2 from './netv2.js';
 import * as netv21 from './netv21.js';

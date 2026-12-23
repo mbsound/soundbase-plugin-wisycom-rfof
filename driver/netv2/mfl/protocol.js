@@ -56,6 +56,8 @@ export const LINK = Object.freeze({
   GAIN_RANGE: 0x0c,
   MAIN_WAVELENGTH: 0x0f,
   FIXED_FILTER_INFO: 0x10,
+  // the bandwidth of the tunable filter of a board that also has fixed filters; the reply is [0x11, u16 MHz]
+  TUN_FILTER_BANDWIDTH: 0x11,
 });
 
 /** Alarm code of the "optical power too high" alarm, enabled with cmd 0x6D [00, code, on]. */
@@ -72,6 +74,8 @@ export const CARD_TYPE = Object.freeze({ 0: 'RX', 1: 'TX' });
 export const GAIN_MODES = ['Manual', 'Low noise', 'Normal', 'High IP3'];
 export const MODE_ANT = 0;
 export const GAIN_MODE_MANUAL = 0;
+/** The gain each fixed gain mode stands for, dB, by gain mode code (Manual has none: it uses the gain setting). */
+export const FIXED_MODE_GAIN = Object.freeze({ 1: 6, 2: 0, 3: -6 });
 
 /**
  * Firmware gate: true when version { major, minor, rc } is at least [major, minor, rc].
@@ -97,6 +101,8 @@ export const VARIANTS = Object.freeze({
     // the unit is refused below this firmware (a release is rc 255)
     minFirmware: [1, 5, 255],
     modes: ['ANT', 'IFB'],
+    // the pass bands of the two internal filters when the configuration does not carry them, MHz
+    intFilters: [{ min: 150, max: 840 }, { min: 470, max: 840 }],
     // modes 2..5, on firmware from 1.15-rc10
     extraModes: ['1ifb', '2ifb', '3ifb', '4ifb'],
     extraModesFrom: [1, 15, 10],
@@ -113,6 +119,7 @@ export const VARIANTS = Object.freeze({
     rxStatusExtFrom: [1, 3, 0],
     minFirmware: [1, 0, 255],
     modes: ['ANT', 'IFB'],
+    intFilters: [{ min: 150, max: 840 }, { min: 470, max: 840 }],
     extraModes: [],
     extraModesFrom: null,
     highOpticalAlarmFrom: [1, 7, 0],
@@ -143,12 +150,15 @@ const i16 = (p, o) => (p.length >= o + 2 ? p.readInt16BE(o) : null);
 const u16 = (p, o) => (p.length >= o + 2 ? p.readUInt16BE(o) : null);
 const round = (v, d = 2) => (v === null ? null : Math.round(v * 10 ** d) / 10 ** d);
 
-/** Text as the unit stores it: printable ASCII up to the first NUL, trailing blanks trimmed. */
+/**
+ * Text as the unit stores it: the whole field, every byte that is not printable ASCII (a NUL included)
+ * read as a blank, trailing blanks trimmed. A reply shorter than the field carries no name (null).
+ */
 export function parseName(p, size = NAME_SIZE) {
+  if (!p || p.length < size) return null;
   let s = '';
-  for (let i = 0; i < Math.min(size, p.length); i++) {
+  for (let i = 0; i < size; i++) {
     const c = p[i];
-    if (c === 0) break;
     s += c >= 0x20 && c <= 0x7e ? String.fromCharCode(c) : ' ';
   }
   return s.trimEnd();
@@ -301,13 +311,14 @@ export function parseStatusExt(variant, cards, p, version) {
   return { main, cards: out };
 }
 
-/** Temperatures (cmd 0x2F), signed degrees C, -128 = no reading (chassis and card temperatures): [0] chassis, [1..4] slot cards; MFLC adds fan module intake / exhaust. */
+/**
+ * Temperatures (cmd 0x2F), signed degrees C, -128 = no reading: [0] chassis, [1..4] slot cards. An MFLC's
+ * reply is two bytes longer; the fan module's temperatures are taken from the module's own status instead.
+ */
 export function parseTemperatures(variant, p) {
   if (!p || p.length < 5) return null;
   const t = (i) => (p.length > i && p.readInt8(i) !== INVALID_TEMPERATURE ? p.readInt8(i) : null);
-  const out = { main: t(0), slots: [t(1), t(2), t(3), t(4)] };
-  if (variant === 'mflc') { out.fanIn = t(5); out.fanOut = t(6); }
-  return out;
+  return { main: t(0), slots: [t(1), t(2), t(3), t(4)] };
 }
 
 /** Supply rails (cmd 0x44), i16 / 1000 V each, in the order of the variant's voltage list. */
@@ -379,6 +390,11 @@ export function parseFixedFilter(p) {
 /** Event codes pending on a card or the chassis (cmd 0x0E): one byte each. */
 export function parseEvents(p) {
   return p ? [...p] : [];
+}
+
+/** Bandwidth of the tunable filter as tuned (Link 0x11): MHz. Null when the reply is too short. */
+export function parseTunBandwidth(p) {
+  return p ? u16(p, 1) : null;
 }
 
 /** Band-pass working point (Link 0x05): tuned centre MHz, filter attenuation dB. */
@@ -599,12 +615,28 @@ export const ERROR_TEXT = Object.freeze({
   255: 'Error code not valid',
 });
 
-/** One error as a line of text: `[XX] - description.`, or `[XX]` for a code with no description. */
-export function describeError(code) {
-  const text = ERROR_TEXT[code];
+/** The alarms of the unit itself: codes with no text in the general list, named per model. */
+export const DEVICE_ALARM_TEXT = Object.freeze({
+  mfl: Object.freeze({
+    192: 'Optical power overload. Damage may occur',
+  }),
+  mflc: Object.freeze({
+    192: 'Optical power overload. Damage may occur',
+    193: 'Communication timeout with power module',
+    194: 'Fan alarm on power module',
+    195: 'Temperature alarm on power module',
+  }),
+});
+
+/**
+ * One error as a line of text, `[XX] - description.`: the general text of the code, else the text the
+ * model (`variant`) has for it as one of its own alarms. A code with neither has an empty description.
+ */
+export function describeError(code, variant) {
+  const text = ERROR_TEXT[code] ?? DEVICE_ALARM_TEXT[variant]?.[code] ?? '';
   const hex = code.toString(16).toUpperCase().padStart(2, '0');
-  return text === undefined ? `[${hex}]` : `[${hex}] - ${text}.`;
+  return `[${hex}] - ${text}.`;
 }
 
-/** The lines to show for a list of held error codes. */
-export const errorLines = (codes) => (codes ?? []).filter((c) => c !== HIDDEN_ERROR).map(describeError);
+/** The lines to show for a list of held error codes of a unit of the given model. */
+export const errorLines = (codes, variant) => (codes ?? []).filter((c) => c !== HIDDEN_ERROR).map((c) => describeError(c, variant));

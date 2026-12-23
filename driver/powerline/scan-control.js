@@ -16,7 +16,8 @@ export class ScanControl {
    */
   constructor({ link, report, unitKey, name = '', inputs = () => [] }) {
     this.inputs = inputs;
-    this.host = new PowerLineHost(link, { protocol: 'netv21', name });
+    // the unit this control belongs to has had its session opened over this connection already
+    this.host = new PowerLineHost(link, { protocol: 'netv21', name, sessionOpen: true });
     this.report = report;
     this.unitKey = unitKey;
     this.running = null;

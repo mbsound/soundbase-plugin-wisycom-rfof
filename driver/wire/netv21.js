@@ -58,7 +58,8 @@ export function build({ flags = 0, src = PC_ADDRESS, dst, token, status = 0, gro
 
 /** Parses one unframed message, or returns null when it is not a valid NETv21 message. */
 export function parse(m) {
-  if (m.length < HEADER_SIZE) return null;
+  // a received message is shorter than MAX_SIZE bytes
+  if (m.length < HEADER_SIZE || m.length >= MAX_SIZE) return null;
   const size = m.readUInt16LE(8);
   // bytes after the declared payload are tolerated; the checksum still covers everything received
   if (m.length < HEADER_SIZE + size) return null;

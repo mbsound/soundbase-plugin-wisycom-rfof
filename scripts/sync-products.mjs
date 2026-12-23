@@ -11,7 +11,7 @@ const path = new URL('../soundbase-plugin.json', import.meta.url);
 const m = JSON.parse(readFileSync(path, 'utf8'));
 
 m.name = 'Wisycom RFoF';
-m.contract = { core: '1.5', modules: { ChannelMonitoring: '1.2', PropertyControl: '1.1' } };
+m.contract = { core: '1.6', modules: { ChannelMonitoring: '1.3', PropertyControl: '1.1' } };
 
 m.products = MODELS.map((model) => {
   const nameKey = Array.isArray(model.channels) ? model.channels[0]?.name : null;

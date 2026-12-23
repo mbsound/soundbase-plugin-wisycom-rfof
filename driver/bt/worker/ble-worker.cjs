@@ -29,8 +29,9 @@ const MODE_CHARACTERISTIC = '75a9f022af034e41b4bc9de90a47d50b';
 const TO_UNIT_CHARACTERISTIC = 'a9da60400823499594ec9ce41ca28833';
 const FROM_UNIT_CHARACTERISTIC = 'a73e9a10628f4494a09912efaf72258f';
 const STREAM_MODE = Buffer.from([0x01]);
-// the two forms the stream service is advertised in
-const ADVERTISED_SERVICES = [STREAM_SERVICE, 'f5361a335924ea459d956142f0c4b307'];
+// the two 128-bit service entries a unit of this maker advertises, as the library names them: the stream
+// service's identifier with its bytes in the order they are sent, in either of two arrangements
+const ADVERTISED_SERVICES = ['07b3c4f04261959d45ea2459331a36f5', '07b3c4f04261959dea455924f5361a33'];
 const COMPANY = [0x38, 0x0b];
 const KEEP_ALIVE_MS = 2000;
 const CONNECT_MS = 10000;
@@ -56,7 +57,7 @@ const connections = new Map(); // id -> { p, mode, rx, tx, queue, timer }
 let scanWanted = false;
 let scanning = false;
 
-/** One of this maker's units: the stream service among its advertised services, or manufacturer data starting 38 0B. */
+/** One of this maker's units: one of the two service entries among its advertised services, or manufacturer data starting 38 0B. */
 function ours(advertisement) {
   const uuids = (advertisement && advertisement.serviceUuids) || [];
   if (uuids.some((u) => ADVERTISED_SERVICES.includes(plain(u)))) return true;

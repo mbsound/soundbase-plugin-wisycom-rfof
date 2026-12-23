@@ -120,3 +120,90 @@ test('a unit is taken up only when its network module names one of this plugin\'
   for (const [product, id] of [['MFL', 'mfl'], ['MFLC', 'mflc'], ['MATF', 'matf'], ['BFLx2', 'bflx2'], ['BFLT2', 'bflx2'], ['BFLR2', 'bflx2']]) assert.equal(netModelFor(product)?.id, id, product);
   for (const product of ['MAT288', 'SPL2208', 'MRK980', 'BFLT1', '', undefined]) assert.equal(netModelFor(product), null, String(product));
 });
+
+test('a unit found on another data port carries that port in its id, and is opened on it', async () => {
+  const { discoveryEntry, createMonitoringAdapter } = await import('../adapter.js');
+  const { modelById } = await import('../driver/models.js');
+  const u = { model: modelById('matf'), product: 'plugin:wisycom-rfof/matf' };
+  // the module announced port 3000 and the unit answered there
+  const e = discoveryEntry('192.0.2.13', { port: 3000, ...u }, 3000, 'MATF');
+  assert.equal(e.id, 'net:192.0.2.13:3000');
+  assert.equal(e.transport.port, 3000);
+  // the adapter is given the id, the product and the device settings only
+  const found = createMonitoringAdapter({ id: e.id, product: e.product, config: {} }, {});
+  assert.equal(found.host, '192.0.2.13');
+  assert.equal(found.port, 3000);
+  // a Data port setting filled with the usual port does not replace the port the unit was found on
+  assert.equal(createMonitoringAdapter({ id: e.id, product: e.product, config: { port: 2101 } }, {}).port, 3000);
+  // the usual port stays out of the id; a unit added by hand uses its Data port setting
+  const usual = discoveryEntry('192.0.2.13', { port: 2101, ...u }, 2101, 'MATF');
+  assert.equal(usual.id, 'net:192.0.2.13');
+  assert.equal(createMonitoringAdapter({ id: usual.id, product: usual.product, config: {} }, {}).port, 2101);
+  assert.equal(createMonitoringAdapter({ id: 'dev:1', product: e.product, config: { host: '192.0.2.14', port: 4000 } }, {}).port, 4000);
+});
+
+test('the unit\'s session is closed by whichever device lets go of the connection last, an antenna included', async () => {
+  const { startFakeUnit } = await import('../driver/fake/fake-unit.js');
+  const { fakeAntenna, netv21AntennaHandler } = await import('../driver/fake/xfa-fake.js');
+  const { createMonitoringAdapter } = await import('../adapter.js');
+  const antenna = fakeAntenna({ model: 'bfa', busId: 0x42, input: 1, side: 'A' });
+  const unit = await startFakeUnit({ model: 'matf', name: 'MATF', extra: netv21AntennaHandler([antenna], { beginEnd: true }) });
+  const quiet = { refreshIntervalMs: 60_000, meterIntervalMs: 60_000 };
+  const host = createMonitoringAdapter({ id: `net:127.0.0.1:${unit.port}`, product: 'plugin:wisycom-rfof/matf', config: {} }, quiet);
+  const behind = createMonitoringAdapter({ id: `net:127.0.0.1:${unit.port}~00000042`, product: 'plugin:wisycom-rfof/bfa', config: {} }, quiet);
+  const closes = () => unit.log.filter((l) => l.dst === 0 && l.group === 0 && l.cmd === 1).length;
+  try {
+    await host.open();
+    await behind.open();
+    assert.equal(unit.connections(), 1, 'one connection for both');
+    // the unit itself goes first: the antenna still works through the session, so it stays open
+    await host.close();
+    assert.equal(closes(), 0);
+    assert.equal(unit.connections(), 1);
+    // the antenna is the last one out: it closes the session before the connection goes
+    await behind.close();
+    assert.equal(closes(), 1);
+  } finally {
+    await host.close().catch(() => {});
+    await behind.close().catch(() => {});
+    await unit.close();
+  }
+});
+
+test('a refresh cut short by closing the device is not reported as a lost unit', async () => {
+  const { startFakeUnit } = await import('../driver/fake/fake-unit.js');
+  const { createMonitoringAdapter } = await import('../adapter.js');
+  const unit = await startFakeUnit({ model: 'matf', name: 'MATF' });
+  const adapter = createMonitoringAdapter({ id: `net:127.0.0.1:${unit.port}`, product: 'plugin:wisycom-rfof/matf', config: {} }, { refreshIntervalMs: 1000, meterIntervalMs: 60_000 });
+  const fatal = [];
+  adapter.onFatal = (err) => fatal.push(err.message);
+  const until = async (check, what) => {
+    for (const deadline = Date.now() + 10_000; !check();) {
+      if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  };
+  try {
+    await adapter.open();
+    // the next refresh hangs until it is told to fail, as one does whose connection is closed under it
+    let fail = null;
+    adapter.unit.refresh = () => new Promise((_, reject) => { fail = reject; });
+    await until(() => fail, 'the next refresh to start');
+    await adapter.close();
+    fail(new Error('link closed'));
+    await until(() => adapter.refreshing === false, 'the refresh to end');
+    assert.deepEqual(fatal, []);
+  } finally {
+    await adapter.close().catch(() => {});
+    await unit.close();
+  }
+});
+
+test('a unit is known by the exact name of one of this plugin\'s products; any other name starting MFL is an MFL', async () => {
+  const { modelFromIdName, netModelFor } = await import('../driver/models.js');
+  for (const [name, id] of [['MATF', 'matf'], ['BFLx2', 'bflx2'], ['BFLR2', 'bflx2'], ['BFLT2', 'bflx2'], ['PFL-x', 'bflx2'], ['PFL-T', 'bflx2'], ['PFL-R', 'bflx2'],
+    ['MFL', 'mfl'], ['MFLC', 'mflc'], ['MFL-2', 'mfl'], ['MFLX', 'mfl']]) assert.equal(modelFromIdName(name)?.id, id, name);
+  for (const name of ['matf', 'BFLX2', 'PFL-X', 'MATF2', ' MATF', 'mfl', 'MF', 'MAT288', '', undefined]) assert.equal(modelFromIdName(name), null, String(name));
+  // the product a network module announces is compared whole, letter case included
+  for (const product of ['BFLX2', 'PFL-X', 'matf', 'MFL-2', ' MFL']) assert.equal(netModelFor(product), null, product);
+});

@@ -552,6 +552,7 @@ export class TableDevice {
     if (p.a === 'r') throw Object.assign(new Error(`${propertyId} is read-only`), { status: 400 });
     const raw = fromDisplay(p, value);
     if (entry.scope === 'channel') {
+      if (this.channelCount > 1 && !ch) throw Object.assign(new Error(`no channel ${channelIndex}`), { status: 400 });
       const index = this.channelCount > 1 ? ch.index : 0;
       const back = await this.#writeOne(p, raw, index, true);
       this.report(SETTINGS_KEY, { channels: { [channelIndex ?? 1]: { [propertyId]: toDisplay(p, back) } } });

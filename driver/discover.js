@@ -33,7 +33,7 @@ export async function probeUnit(ip, port, { timeoutMs = 700, connectTimeoutMs = 
     if (!model) return [];
     const found = [{ port, model, product: productId(model) }];
     // powered antennas on the unit's inputs, reached through this same connection
-    for (const a of await listHostAntennas(link, model, modelById, productId)) found.push({ port, ...a });
+    for (const a of await listHostAntennas(link, model, modelById, productId, id.name)) found.push({ port, ...a });
     return found;
   } catch {
     return [];

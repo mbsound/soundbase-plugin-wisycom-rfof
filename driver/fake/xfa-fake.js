@@ -7,18 +7,23 @@
 //   ant.get('Gain'); ant.set('Gain', 12); ant.log
 //   handler.state    { timeoutMs, scanning, begun, log }: the host's power-line side
 //
-// The antenna behaves as the real one is expected to: a name is nine bytes on the
-// wire (eight characters and a terminator), a write of the wrong size is refused,
-// the gain range is signed, the tunable-info blob is the band at the present
-// frequency, the version is [rc, minor, major], and the rotation and filter-name
-// entries exist only from the firmware that introduced them. A host that brackets
-// device traffic (MATF) answers for a device only between begin and end, and no
-// host passes a message on while it is scanning.
+// The antenna's message layouts are the real ones: a name is nine bytes on the
+// wire (eight characters and a terminator), the gain range is signed, the version
+// is [rc, minor, major], the ID reply names the model, and the rotation and
+// filter-name entries exist only from the firmware that introduced them.
+//
+// Stand-ins, chosen for the tests and not known to be what a real unit does: the
+// type byte in the host's list (any of 1, 2, 3; it does not follow the model), the
+// refusal of a write of the wrong size, the band the tunable-info blob gives around
+// the present frequency, and how a host answers for a device it cannot reach: here
+// code 11 while it scans, 12 for a place with no device, and on a host that
+// brackets device traffic (MATF) 13 outside begin and end. Such a host here lets
+// several devices be between begin and end at once; whether a real one does is not
+// known.
 
 import { address, encodeValue, decodeValue, loadTable } from '../datalist/datalist.js';
 import { GROUP, SYSTEM } from '../wire/netv21.js';
 
-const TYPES = { bfa: 1, lfa: 2, adfa: 3 };
 const PL = { OPEN: 0, CLOSE: 1, ID: 2, SERIAL: 3, APP_VERSION: 5, STATUS: 7, SAVE: 17, BLINK: 20, DATA_LIST: 27 };
 const SIZES = { u8: 1, i8: 1, u16: 2, i16: 2, u32: 4, i32: 4 };
 const NAME_BYTES = 9;
@@ -41,6 +46,8 @@ export function fakeAntenna({
   filterNames = ['Tunable', 'NB', 'WB'],
   serial = 'WA0012345', // ten bytes on the wire: blank-padded or zero-padded text
   status = 0x40, // LED orange
+  type = 1, // the list entry's type byte: 1, 2 or 3 marks a powered antenna
+  idName = model.toUpperCase(), // the model name the antenna gives in its ID reply
 } = {}) {
   const table = loadTable(model);
   const byAddr = new Map(table.params.map((p) => [address(p.d, p.id), p]));
@@ -99,14 +106,14 @@ export function fakeAntenna({
   }
 
   return {
-    model, busId, input, side, type: TYPES[model], log, state,
+    model, busId, input, side, type, log, state,
     index: 0,
     handle(cmd, payload) {
       log.push({ cmd, payload: Buffer.from(payload) });
       switch (cmd) {
         case PL.OPEN: state.open = true; return { data: Buffer.alloc(0) };
         case PL.CLOSE: state.open = false; return { data: Buffer.alloc(0) };
-        case PL.ID: return { data: idBlock(model.toUpperCase(), 1) };
+        case PL.ID: return idName === null ? { code: 6 } : { data: idBlock(idName, 1) };
         case PL.SERIAL: return serial === null ? { data: Buffer.alloc(0) } : { data: Buffer.concat([Buffer.from(serial, 'latin1'), Buffer.alloc(10, 0x20)]).subarray(0, 10) };
         case PL.APP_VERSION: return firmware ? { data: Buffer.from(firmware) } : { code: 6 }; // null: the antenna gives no version
         case PL.STATUS: return { data: Buffer.from([state.status | (state.blink ? 0x10 : 0)]) };
@@ -158,11 +165,11 @@ function tunnel(antennas, body, st, beginEnd) {
 
 /**
  * For startFakeUnit({ extra }): the host's power-line group (NETv21 group 3).
- *   beginEnd  the host passes messages on only between cmd 8 and cmd 9 (a MATF)
+ *   beginEnd  true: the host passes messages on only between cmd 8 and cmd 9 (a stand-in for a MATF; off unless asked for)
  *   config    the host's configuration reply (system cmd 15), for hosts that have one
  *   answersScan  false: the host gives no reply to the query for its scan state
  */
-export function netv21AntennaHandler(antennas, { inputs = 4, beginEnd = true, timeoutMs = 300, config = null, answersScan = true } = {}) {
+export function netv21AntennaHandler(antennas, { inputs = 4, beginEnd = false, timeoutMs = 300, config = null, answersScan = true } = {}) {
   const st = hostState(timeoutMs);
   const handler = (req) => {
     if (config && req.group === GROUP.SYSTEM && req.cmd === SYSTEM.CONFIG) return Buffer.from(config);

@@ -56,6 +56,8 @@ export class BluetoothUnits {
     this.finding = 0;
     this.idleTimer = null;
     manager.on('adv', (a) => this.#heard(a));
+    // a new worker knows no unit until it has heard it itself
+    manager.on('down', () => { for (const u of this.units.values()) u.live = false; });
   }
 
   // ---------------------------------------------------------------- advertisements
@@ -66,7 +68,7 @@ export class BluetoothUnits {
     let u = this.units.get(peripheral);
     // a radio that now advertises another model is another unit
     if (!u || u.model !== adv.model) {
-      u = { peripheral, model: adv.model, serial: null, name: null, firmware: null, token: null, connectable: false, at: 0, rssi: null };
+      u = { peripheral, model: adv.model, serial: null, name: null, firmware: null, token: null, connectable: false, at: 0, rssi: null, live: false };
       this.units.set(peripheral, u);
     }
     const serial = adv.payload === 0 ? adv.serial : u.serial;
@@ -83,6 +85,8 @@ export class BluetoothUnits {
       u.connectable = adv.pairingEnabled;
     }
     u.at = at;
+    // heard by the worker that is running now, so that worker can connect to it
+    u.live = true;
     u.rssi = rssi;
     u.token = adv.token;
     if (adv.payload === 0) {
@@ -157,7 +161,7 @@ export class BluetoothUnits {
       for (;;) {
         if (!this.manager.scanning && !(await this.manager.startScan())) throw new Error(`${this.manager.why()}.`);
         u = this.#bySerial(serial);
-        const fresh = u && Date.now() - u.at <= this.freshMs;
+        const fresh = u && u.live && Date.now() - u.at <= this.freshMs;
         far = !!fresh && !this.store.has(serial) && u.rssi !== null && u.rssi < NEAR_RSSI;
         if (fresh && !far) break;
         if (Date.now() >= until) {
@@ -217,10 +221,13 @@ export class BluetoothUnits {
     await stream.keepAlive(this.keepAliveMs);
   }
 
-  /** Keeps the pairing of the unit behind this Link, once the unit has been opened. */
+  /**
+   * Keeps the pairing of the unit behind this Link, once the unit has been opened. True when it is kept for
+   * later runs as well: false with no folder to keep it in, or when it could not be written there.
+   */
   remember(link) {
     const stream = link.socket;
-    if (stream?.serial && stream.pairing) this.store.set(stream.serial, stream.pairing);
+    if (stream?.serial && stream.pairing) return this.store.set(stream.serial, stream.pairing);
     return this.store.persistent;
   }
 }

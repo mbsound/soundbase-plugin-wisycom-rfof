@@ -8,9 +8,9 @@
 //   A<mac>/<data port>/<m s e i c [p]>/<E S>/<owner name>/<device name>
 //   e.g. A0.150.30.213.55.74/2101/NS*IC/*S/Owner/Device
 //
-// Flag c is the data connection: C = TCP connection open (another controller,
-// or this computer), U = UDP, O = opening, _ or * = closed.
-// Status "U" answers A<peer ip>/<peer port>/... : who holds the data connection.
+// Flag c is the data connection: C = a TCP connection is open (another controller,
+// or this computer). Any other character there is taken as "no connection".
+// Status "U" answers A<peer ip>/... : the address that holds the data connection.
 
 import dgram from 'node:dgram';
 import os from 'node:os';
@@ -31,7 +31,7 @@ export function parseEcho(text) {
     dataPort: Number(f[1]) || null,
     flags,
     firmwareMode: loader ? 'loader' : 'application',
-    connection: conn === 'C' ? 'tcp' : conn === 'U' ? 'udp' : conn === 'O' ? 'opening' : 'closed',
+    connection: conn === 'C' ? 'tcp' : 'closed',
     owner: full ? f[4] : '',
     device: full ? f[5].trimEnd() : '',
   };
@@ -40,7 +40,8 @@ export function parseEcho(text) {
 export function parseStatus(text) {
   if (!text.startsWith('A')) return null;
   const f = text.slice(1).split('/');
-  return { peerIp: f[0] || null, peerPort: Number(f[1]) || null };
+  // the first field is the address that holds the data connection; the rest is not used
+  return { peerIp: f[0] || null };
 }
 
 function broadcastAddresses(iface) {

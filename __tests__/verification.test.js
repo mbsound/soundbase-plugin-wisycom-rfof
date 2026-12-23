@@ -52,7 +52,8 @@ test('missing MATF configuration cannot imply an installed or empty board', asyn
   let state;
   const dev = new MatfCard({ model: modelById('matf'), link: { async netv21() { throw new Error('offline'); } },
     report(k, v) { if (k.endsWith('.settings')) state = v.channels; } });
-  await dev.open();
+  // a unit that does not answer the configuration request is not opened; what the card would show stays unknown
+  await assert.rejects(dev.open(), /did not answer with its configuration/);
   await dev.refresh();
   assert.equal(state[1].acLed, 'unknown');
   assert.equal(state[1].bars, 'none');

@@ -10,7 +10,11 @@ import { layoutFor } from '../driver/layouts.js';
 import {
   Bfl1Device, PARAM, decodeId, decodeVersion, decodeConfig, decodeFilterRecord, decodeStatus, gainText, modeText, filterText,
 } from '../driver/bt/bfl1-device.js';
-import { startBfl1Fake, bfl1Config, bfl1FilterRecord, bfl1Status } from '../driver/fake/bfl1-fake.js';
+import { startBfl1Fake, createBfl1Unit, bfl1Config, bfl1FilterRecord, bfl1Status } from '../driver/fake/bfl1-fake.js';
+import { LINK_RULES } from '../driver/bt/units.js';
+import { EventEmitter } from 'node:events';
+import * as slip from '../driver/wire/slip.js';
+import * as netv21 from '../driver/wire/netv21.js';
 import { createMonitoringAdapter, productId } from '../adapter.js';
 
 const UNIT = 'x.wisycom-rfof.unit';
@@ -21,6 +25,8 @@ const until = async (fn, what = 'condition', ms = 2000) => {
   while (Date.now() < end) { if (fn()) return; await delay(10); }
   throw new Error(`timed out waiting for ${what}`);
 };
+/** The message inside one frame. */
+const one = (frame) => { let got = null; new slip.Decoder((m) => { got = m; }).push(frame); return got; };
 const refused = (p, re) => assert.rejects(p, (e) => e.status === 400 && (!re || re.test(e.message)));
 
 /** A device on a fake unit; the state it reports is merged the way the host does. */
@@ -224,7 +230,7 @@ test('bfl1: a write is followed by a save of that setting and a save of everythi
     await dev.set({ propertyId: 'gain', value: '+6' });
     assert.deepEqual(sent(unit, from).slice(0, 3), ['64/1 0:201=06', '2/2 c900', '2/3']);
     assert.equal(unit.state.gain, 6);
-    assert.equal(settings.gain, '+6', 'the answer to the write carries the value');
+    assert.equal(settings.gain, '+6', 'this stand-in answers a write with the value as stored');
     assert.deepEqual(unit.state.saved, [201]);
     assert.equal(unit.state.savedAll, 1);
     await dev.set({ propertyId: 'gain', value: '-6' });
@@ -365,13 +371,19 @@ test('bflt1: the filter frequency is written as a whole number of MHz within 460
     // the unit says its frequency changed: the filter is read again, and the tunable filter's record with it
     await until(() => card.filterFreq === '630-670', 'the tuned range');
     assert.equal(settings.tunableFrequency, 650);
+    // the two ends of the range are taken
     from = unit.log.length;
-    await dev.set({ propertyId: 'tunableFrequency', value: 100 });
-    assert.equal(sent(unit, from)[0], '64/1 0:302=cc01', 'held to 460');
+    await dev.set({ propertyId: 'tunableFrequency', value: 460 });
+    assert.equal(sent(unit, from)[0], '64/1 0:302=cc01');
     from = unit.log.length;
-    await dev.set({ propertyId: 'tunableFrequency', value: 9000.4 });
-    assert.equal(sent(unit, from)[0], '64/1 0:302=e402', 'held to 740');
-    await refused(dev.set({ propertyId: 'tunableFrequency', value: 'x' }));
+    await dev.set({ propertyId: 'tunableFrequency', value: 740 });
+    assert.equal(sent(unit, from)[0], '64/1 0:302=e402');
+    // anything else is refused, and nothing is written
+    from = unit.log.filter((r) => r.group === 64 && r.payload.length > 4).length;
+    for (const value of [459, 741, 100, 9000.4, 600.5, 'x', '', null, true]) {
+      await refused(dev.set({ propertyId: 'tunableFrequency', value }), /whole number of MHz from 460 to 740/);
+    }
+    assert.equal(unit.log.filter((r) => r.group === 64 && r.payload.length > 4).length, from, 'nothing is written');
   });
   await withUnit('bflt1', { state: { mode: 1 }, filters: [{ flags: 3, name: 'A', min: 470, max: 550 }] }, async ({ unit, dev }) => {
     const from = unit.log.length;
@@ -417,6 +429,173 @@ test('bfl1: a write the unit refuses is still followed by the saves, and fails',
     await assert.rejects(dev.set({ propertyId: 'gain', value: '+6' }), /parameter locked/);
     assert.deepEqual(sent(unit, from), ['64/1 0:201=06', '2/2 c900', '2/3']);
     assert.equal(settings.gain, '±0');
+  });
+});
+
+test('bfl1: a save the unit refuses fails the change, and both saves are still sent', async () => {
+  await withUnit('bflt1', { state: { mode: 1, gain: 0 }, saveCode: 10 }, async ({ unit, dev }) => {
+    const from = unit.log.length;
+    await assert.rejects(dev.set({ propertyId: 'gain', value: '+6' }), /was not saved in the unit \(execution error\)/);
+    assert.deepEqual(sent(unit, from).slice(0, 3), ['64/1 0:201=06', '2/2 c900', '2/3']);
+    assert.equal(unit.state.gain, 6, 'the write itself was taken');
+    assert.deepEqual(unit.state.saved, []);
+    assert.equal(unit.state.savedAll, 1);
+  });
+  await withUnit('bflr1', { state: { mode: 0 }, saveAllCode: 14 }, async ({ unit, dev }) => {
+    const from = unit.log.length;
+    await assert.rejects(dev.set({ propertyId: 'boost', value: true }), /was not saved in the unit \(execution not allowed\)/);
+    assert.deepEqual(sent(unit, from).slice(0, 3), ['64/1 0:200=01', '2/2 c800', '2/3']);
+    assert.deepEqual(unit.state.saved, [200]);
+  });
+  // the write's own refusal is the one reported when both are refused
+  await withUnit('bflt1', { state: { mode: 1, gain: 0 }, refuse: [201], saveCode: 10 }, async ({ dev }) => {
+    await assert.rejects(dev.set({ propertyId: 'gain', value: '+6' }), /parameter locked/);
+  });
+});
+
+test('bfl1: a unit that acknowledges a write with nothing and raises no event still takes the change', async () => {
+  // what a unit puts in the answer to a write is not laid down: with nothing in it the write succeeds, and the
+  // shown value follows the next thing the unit says about the setting
+  await withUnit('bflt1', { state: { mode: 1, gain: 0 }, plainWrites: true }, async ({ unit, dev, settings }) => {
+    const from = unit.log.length;
+    await dev.set({ propertyId: 'gain', value: '+6' });
+    assert.deepEqual(sent(unit, from).slice(0, 3), ['64/1 0:201=06', '2/2 c900', '2/3']);
+    assert.equal(unit.state.gain, 6);
+    assert.deepEqual(unit.state.saved, [201]);
+    assert.equal(settings.gain, '±0', 'nothing the unit said named the new value yet');
+    dev.onFrame({ protocol: 'netv21', code: 0, group: 64, cmd: 1, payload: Buffer.from([0, 0, 201, 0, 6]) });
+    await until(() => settings.gain === '+6', 'the value once the unit names it');
+  });
+});
+
+// ---------------------------------------------------------------- answers that arrive out of turn
+
+/**
+ * A device on a stand-in unit over a stream in this process, with the Bluetooth link rules. `deliver(bytes, emit)`
+ * decides how each answer of the unit reaches the Link (default: as it is).
+ */
+async function overStream(id, { unitOpts = {}, deliver = (bytes, emit) => emit(bytes), answerMs = 300 } = {}, fn) {
+  const unit = createBfl1Unit({ model: id, statusEveryMs: 0, ...unitOpts });
+  const stream = new EventEmitter();
+  stream.destroyed = false;
+  stream.readyState = 'open';
+  stream.destroy = () => { if (!stream.destroyed) { stream.destroyed = true; stream.readyState = 'closed'; stream.emit('close'); } };
+  const emit = (bytes) => { if (!stream.destroyed) stream.emit('data', Buffer.from(bytes)); };
+  const sock = { write: (bytes) => setImmediate(() => deliver(Buffer.from(bytes), emit)) };
+  unit.attach(sock);
+  stream.write = (buf) => { unit.receive(sock, Buffer.from(buf)); return true; };
+  const link = new Link({ host: 'bt:test', port: 0, ...LINK_RULES, timeoutMs: 300, open: async () => stream });
+  const state = { [UNIT]: {}, [SETTINGS]: {} };
+  const report = (k, v) => {
+    if (k === UNIT) Object.assign(state[UNIT], v);
+    else if (k === SETTINGS) Object.assign(state[SETTINGS], v.channels[1]);
+  };
+  const dev = new Bfl1Device({ link, model: modelById(id), report, answerMs });
+  try {
+    await link.connect();
+    await fn({ unit, dev, link, emit, settings: state[UNIT], card: state[SETTINGS] });
+  } finally {
+    dev.close();
+    link.close();
+    unit.stop();
+  }
+}
+
+/** A status report as the unit sends it by itself, with this status byte. */
+const pushed = (status) => slip.encode(netv21.build({ src: 0, dst: 0xfe, token: 0, status, group: 0, cmd: 11,
+  payload: bfl1Status({ transmitter: true, linkOn: true, supplyVolts: 12000 }) }));
+
+test('bfl1: a status report just before each answer changes nothing, whatever its status byte says', async () => {
+  // which status byte a unit gives the reports it sends by itself is not laid down: with the acknowledgement
+  // bit (0x40) a report ends the request under way, and the unit's own answer follows by itself
+  for (const flags of [0x00, 0x80, 0x40, 0xc0]) {
+    await overStream('bflt1', { unitOpts: { refuse: [201], state: { mode: 1, gain: 0 } }, deliver: (bytes, emit) => { emit(pushed(flags)); emit(bytes); } },
+      async ({ unit, dev, settings }) => {
+        await dev.open();
+        const what = `status byte 0x${flags.toString(16)}`;
+        assert.deepEqual(dev.identity(), { model: 'BFLT1', firmware: '1.2.0', serial: '24150001' }, what);
+        assert.equal(dev.versions.boot, '1.0.0', what);
+        assert.equal(dev.productName, 'BFLT1', what);
+        assert.deepEqual(dev.ifbRange, { min: 470, max: 800 }, what);
+        assert.equal(dev.filters.filter(Boolean).length, 4, what);
+        assert.equal(dev.supplyVolts, 12000, what);
+        // every request went out once, in order
+        assert.deepEqual(sent(unit).slice(0, 8), ['0/0', '2/0 003200', '0/15', '0/2', '0/3', '0/4', '0/7', '0/8'], what);
+        assert.equal(unit.log.length, 22, what);
+        // a write the unit refuses fails, and the saves follow all the same
+        let from = unit.log.length;
+        await assert.rejects(dev.set({ propertyId: 'gain', value: '+6' }), /parameter locked/, what);
+        assert.deepEqual(sent(unit, from), ['64/1 0:201=06', '2/2 c900', '2/3'], what);
+        // one it takes succeeds
+        from = unit.log.length;
+        await dev.set({ propertyId: 'name', value: 'NEW' });
+        assert.equal(settings.name, 'NEW', what);
+        assert.deepEqual(unit.state.saved.slice(-1), [0], what);
+      });
+  }
+});
+
+test('bfl1: every answer arriving twice changes nothing', async () => {
+  // a request sent again can be answered twice; the second answer lands on whatever is asked next
+  // straight after the first, or just before the answer to the next request
+  for (const late of [false, true]) {
+    let last = null;
+    const twice = (bytes, emit) => {
+      if (!late) { emit(bytes); emit(bytes); return; }
+      if (last) emit(last);
+      emit(bytes);
+      last = bytes;
+    };
+    await overStream('bflt1', { unitOpts: { refuse: [201], saveCode: 0, state: { mode: 1, gain: 0, name: 'ONE' } }, deliver: twice }, async ({ unit, dev, settings }) => {
+      await dev.open();
+      await dev.refresh();
+      assert.deepEqual(dev.identity(), { model: 'BFLT1', firmware: '1.2.0', serial: '24150001' });
+      assert.deepEqual([settings.name, settings.rfMode, settings.gain, settings.filter], ['ONE', 'ANT', '±0', '470-550']);
+      assert.equal(unit.log.length, 22, 'every request went out once');
+      await assert.rejects(dev.set({ propertyId: 'gain', value: '+6' }), /parameter locked/);
+      await dev.set({ propertyId: 'rfMode', value: 'IFB' });
+      assert.equal(unit.state.mode, 0);
+      await until(() => settings.rfMode === 'IFB', 'the new mode');
+    });
+  }
+});
+
+test('bfl1: a write whose own answer never comes is not reported as done', async () => {
+  // the write's answer is swallowed and an acknowledged status report comes in its place
+  let swallow = false;
+  const deliver = (bytes, emit) => {
+    const m = netv21.parse(one(bytes));
+    if (swallow && m.group === 64 && m.cmd === 1) { emit(pushed(0x40)); return; }
+    emit(bytes);
+  };
+  await overStream('bflt1', { unitOpts: { state: { mode: 1, gain: 0 } }, deliver, answerMs: 80 }, async ({ unit, dev, settings }) => {
+    await dev.open();
+    await dev.refresh();
+    swallow = true;
+    const from = unit.log.length;
+    await assert.rejects(dev.set({ propertyId: 'gain', value: '+6' }), /the unit did not answer/);
+    assert.deepEqual(sent(unit, from), ['64/1 0:201=06', '2/2 c900', '2/3'], 'sent once, and the saves follow');
+    assert.equal(settings.gain, '±0');
+    // a read that is not answered by the unit itself is carried on from
+    await dev.pollStatus();
+    swallow = false;
+  });
+});
+
+test('bfl1: what the unit says about itself is taken whenever it arrives', async () => {
+  await withUnit('bflr1', { statusEveryMs: 0 }, async ({ dev }) => {
+    const say = (cmd, payload) => dev.onFrame({ protocol: 'netv21', isAck: true, code: 0, group: 0, cmd, payload });
+    say(2, Buffer.from('BFLR1\0\0B\x02\x03US', 'latin1'));
+    say(3, Buffer.from('99990000', 'latin1'));
+    say(4, Buffer.from('BFLR1-X', 'latin1'));
+    say(7, Buffer.from([0xff, 1, 3, 2]));
+    say(8, Buffer.from([0xff, 0, 1, 1]));
+    assert.deepEqual(dev.id, { name: 'BFLR1', option: 'B', hwClass: 2, hwRev: 3, country: 'US' });
+    assert.deepEqual(dev.identity(), { model: 'BFLR1', firmware: '2.3.1', serial: '99990000' });
+    assert.deepEqual([dev.productName, dev.versions.boot], ['BFLR1-X', '1.1.0']);
+    // with an error code nothing is taken
+    dev.onFrame({ protocol: 'netv21', isAck: true, code: 10, group: 0, cmd: 3, payload: Buffer.from('X') });
+    assert.equal(dev.serial, '99990000');
   });
 });
 
@@ -533,6 +712,13 @@ test('bfl1: status reports that have stopped are switched on again, and nothing 
     await delay(80);
     await dev.pollStatus();
     assert.equal(unit.log.length, from);
+    // the short status report counts as a report as well: it starts the quiet clock, and shows nothing
+    dev.onFrame({ protocol: 'netv21', code: 0, group: 0, cmd: 10, payload: Buffer.alloc(4) });
+    assert.notEqual(dev.lastStatusAt, null);
+    assert.equal(dev.supplyVolts, null);
+    await until(() => Date.now() - dev.lastStatusAt > 20, 'the quiet time');
+    await dev.pollStatus();
+    assert.deepEqual(sent(unit, from), ['2/0 013200']);
   }, { statusQuietMs: 20 });
 });
 

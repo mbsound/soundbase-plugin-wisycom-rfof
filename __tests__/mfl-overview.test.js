@@ -95,3 +95,51 @@ test('mfl: the overview error light follows any card or the chassis holding an e
     assert.equal(t.state[SETTINGS][1].anyErrors, true, 'the chassis in error');
   } finally { await t.done(); }
 });
+
+test('mfl: a setting is listed once per card channel, a card\'s own form of it in place of the common one', async () => {
+  const t = await boot({ slots: ['TX', 'TX', 'RX', 'TX'] });
+  try {
+    // cards with their own gain limits and their own list of filters
+    t.unit.card(1).gainRange = { nominalMin: -6, nominalMax: 12, realMin: -8, realMax: 14 };
+    t.unit.card(3).fixedFilters = [{ code: 4, min: 470, max: 530 }];
+    await t.dev.refresh();
+    const channel = t.dev.properties().filter((p) => p.scope === 'channel');
+    const seen = new Map();
+    for (const p of channel) seen.set(`${p.id}/${p.channelIndex}`, (seen.get(`${p.id}/${p.channelIndex}`) ?? 0) + 1);
+    assert.deepEqual([...seen].filter(([, n]) => n > 1), [], 'no setting twice on one channel');
+    const gain = (n) => channel.filter((p) => p.id === 'gain' && p.channelIndex === n).map((p) => [p.value.min, p.value.max]);
+    assert.deepEqual(gain(2), [[-10, 20]]);
+    assert.deepEqual(gain(3), [[-6, 12]], 'slot 2 has its own limits, and only those');
+    const filter = (n) => channel.filter((p) => p.id === 'filter' && p.channelIndex === n).map((p) => p.value.options);
+    assert.equal(filter(5).length, 1);
+    assert.ok(filter(5)[0].includes('470 - 530 MHz'));
+    assert.ok(!filter(2)[0].includes('470 - 530 MHz'));
+  } finally { await t.done(); }
+});
+
+test('mfl: a slot that is emptied leaves no reading, level or error on the overview', async () => {
+  const t = await boot({ slots: ['RX', 'TX', null, null] });
+  try {
+    await t.dev.refresh();
+    await t.dev.pollStatus();
+    assert.match(t.state[SETTINGS][1].opt1, /^1: -?\d/);
+    assert.equal(typeof t.state.meters[1].slot1, 'number');
+    t.dev.take(SETTINGS, { channels: { 1: { hasErrors: true } } });
+    assert.equal(t.state[SETTINGS][1].anyErrors, true);
+    t.unit.setSlot(0, null);
+    await t.dev.refresh();
+    const s = t.state[SETTINGS];
+    assert.deepEqual([s[1].slot1, s[1].opt1, s[1].config, s[1].anyErrors], ['Empty', '1: -', '-T--', false]);
+    assert.deepEqual([s[2].cardType, s[2].optText, s[2].hasErrors, s[2].boosterAvailable], ['Empty', null, false, false]);
+    // the overview's bars carry the slots that hold a card
+    let frame = null;
+    const out = t.dev.out;
+    t.dev.out = (key, value) => { if (key === 'meters') frame = value; out(key, value); };
+    await t.dev.pollStatus();
+    assert.ok(frame && !('slot1' in frame.channels[1]) && 'slot2' in frame.channels[1]);
+    // a transmit card in the slot of a receive card has no optical reading
+    t.unit.setSlot(0, 'TX');
+    await t.dev.refresh();
+    assert.deepEqual([t.state[SETTINGS][1].opt1, t.state[SETTINGS][2].optText], ['1: TX', null]);
+  } finally { await t.done(); }
+});

@@ -5,7 +5,7 @@ import { textWidth, sameWidth, filler } from '../driver/textwidth.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { MODELS, productId, createMonitoringAdapter, discoverDevices } from '../adapter.js';
-import { decodeMatfConfig, decodeMatfStatus, MATF_CHANNELS, OPTICAL_BAR_MIN } from '../driver/datalist/matf-card.js';
+import { decodeMatfConfig, decodeMatfStatus, matfAlarmAddresses, MatfCard, MATF_CHANNELS, OPTICAL_BAR_MIN } from '../driver/datalist/matf-card.js';
 import { linkText } from '../driver/datalist/matf-card.js';
 import { matfUnit } from '../driver/fake/simulate.js';
 import { MatfAlarms, decodeAlarms, alarmText, alarmPlace } from '../driver/datalist/matf-alarms.js';
@@ -52,6 +52,11 @@ test('the configuration says which board each slot holds, and each optical board
   const c = decodeMatfConfig(Buffer.concat([chunk(1, common), chunk(3, limits), chunk(4, wl)]));
   assert.deepEqual(c.detected, [0, 0, 1, -2, 0, 0, 3, 0]);
   assert.deepEqual([c.configuredOutput, c.detectedOutput], [[1, 0], [1, 0]]);
+  // the connection board, as configured (after the outputs) and as detected (after the detected outputs)
+  assert.deepEqual([c.configuredConnection, c.detectedConnection], [0, 0]);
+  const other = Buffer.from(common); other.writeInt8(2, 10); other.writeInt8(-2, 21);
+  const d = decodeMatfConfig(chunk(1, other));
+  assert.deepEqual([d.configuredConnection, d.detectedConnection], [2, -2]);
   assert.deepEqual(c.wavelengths[3], { A: [1310, 0], B: [1550, 0] });
   assert.deepEqual(c.wavelengths[7], { A: [1270, 1290], B: [1310, 0] });
   assert.equal(c.wavelengths[1], undefined, 'an RF board has none');
@@ -155,6 +160,15 @@ test('matf: the antenna scan starts from the settings, runs, and ends', async ()
 
 // ---- units set up on purpose -------------------------------------------------------------------------------
 
+/** Waits until `ok()` holds, checking every few milliseconds, for at most `ms`. */
+async function until(ok, ms = 5000) {
+  const end = Date.now() + ms;
+  while (!ok()) {
+    if (Date.now() > end) throw new Error('the awaited condition did not come about');
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
 async function openWith(opts, { interval = 100 } = {}) {
   const unit = await matfUnit(opts);
   const m = MODELS.find((x) => x.id === 'matf');
@@ -172,7 +186,7 @@ async function openWith(opts, { interval = 100 } = {}) {
   a.onFatal = (e) => { throw e; };
   const info = await a.open();
   await new Promise((r) => setTimeout(r, 400));
-  return { a, info, state, close: async () => { await a.close(); await unit.close(); } };
+  return { a, info, state, unit, close: async () => { await a.close(); await unit.close(); } };
 }
 const ids = (info) => info.properties.map((p) => p.id);
 
@@ -391,6 +405,76 @@ test('matf alarms: the status says whose errors are pending: bit 2 of the unit, 
   assert.deepEqual(s.errorsPending, [0, 2, 9]);
 });
 
+test('matf alarms: the addresses asked are the unit, the connection board when detected, the input slots configured for a board, the outputs with a board detected', () => {
+  const cfg = (o) => ({ configured: [0, 0, 1, 1, 0, 0, 1, 1], detected: [0, 0, 1, 1, 0, 0, 1, 1], configuredOutput: [0, 0], detectedOutput: [0, 0], configuredConnection: 0, detectedConnection: 0, ...o });
+  assert.deepEqual(matfAlarmAddresses(cfg({})), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+  // an input slot is asked by what it is configured for (0, 1 or 3), whatever is detected in it
+  assert.deepEqual(matfAlarmAddresses(cfg({ configured: [0, 2, 1, 3, -2, 7, 0, 0], detected: [1, 0, -2, -3, 0, 0, 0, 0] })), [0, 1, 2, 4, 5, 8, 9, 10, 11]);
+  // an output is asked when a board type (0 or 1) is detected there
+  assert.deepEqual(matfAlarmAddresses(cfg({ detectedOutput: [1, -2] })), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+  assert.deepEqual(matfAlarmAddresses(cfg({ detectedOutput: [-3, 2] })), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  // the connection board only when it is detected
+  assert.deepEqual(matfAlarmAddresses(cfg({ detectedConnection: -2 })), [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+  // nothing known of the boards: the unit only
+  assert.deepEqual(matfAlarmAddresses(null), [0]);
+  assert.deepEqual(matfAlarmAddresses(decodeMatfConfig(Buffer.alloc(0))), [0]);
+});
+
+test('matf alarms: through the card, only the addresses the configuration names are asked', async () => {
+  // slot 2 configured for no board, slot 4 configured optical with nothing detected, slot 8 not a board type
+  const t = await openWith({ configured: [0, 2, 1, 1, 0, 0, 1, 7], detected: [0, 0, 1, -2, 0, 0, 1, 1], pending: [3, 5] });
+  try {
+    const asked = () => [...new Set(t.unit.log.filter((e) => e.group === 0x43 && e.cmd === 2).map((e) => e.dst))].sort((a, b) => a - b);
+    assert.deepEqual(asked(), [0, 1, 2, 4, 5, 6, 7, 8, 10, 11]);
+    // errors pending at an address that keeps no alarms (slot 2) are not followed up; at one that does (slot 4), they are
+    await until(() => t.unit.log.some((e) => e.group === 0x43 && e.cmd === 3 && e.dst === 5));
+    assert.ok(!t.unit.log.some((e) => e.group === 0x43 && e.cmd === 3 && e.dst === 3));
+  } finally { await t.close(); }
+});
+
+test('matf: a unit that stops answering the status shows no readings, not its last ones', async () => {
+  const unit = await matfUnit({ ledColours: [2, 2, 2, 2, 2, 2, 2, 2, 2, 2] });
+  const real = new Link({ host: '127.0.0.1', port: unit.port, timeoutMs: 500, tries: 1 });
+  // the same link, except that the status request can be left unanswered
+  let silent = false;
+  const link = new Proxy(real, {
+    get(target, prop) {
+      if (prop !== 'netv21') { const v = target[prop]; return typeof v === 'function' ? v.bind(target) : v; }
+      return (dst, group, cmd, ...rest) => (silent && group === 0 && cmd === 11 ? Promise.reject(new Error('did not answer')) : target.netv21(dst, group, cmd, ...rest));
+    },
+  });
+  const state = {};
+  const report = (k, v) => { for (const [n, x] of Object.entries(v?.channels ?? {})) state[k] = { ...state[k], [n]: x && typeof x === 'object' ? { ...state[k]?.[n], ...x } : x }; };
+  const card = new MatfCard({ link, model: MODELS.find((x) => x.id === 'matf'), report });
+  try {
+    await real.connect();
+    await card.open();
+    await card.refresh();
+    await card.pollStatus();
+    const ch = () => state[KEY];
+    assert.deepEqual([ch()[1].acLed, ch()[2].in1Led, ch()[5].links], ['green', 'green', 'OK']);
+    assert.match(ch()[5].sideA, /^\d\.\d mW$/);
+    silent = true;
+    await assert.rejects(card.pollStatus(), /did not answer/);
+    assert.deepEqual([ch()[1].acLed, ch()[1].dcLed, ch()[2].in1Led, ch()[5].sideA, ch()[5].sideB, ch()[5].links, ch()[5].overA], ['unknown', 'unknown', 'unknown', '-', '-', '-', null]);
+    // and shows them again when it answers
+    silent = false;
+    await card.pollStatus();
+    assert.deepEqual([ch()[1].acLed, ch()[2].in1Led, ch()[5].links], ['green', 'green', 'OK']);
+  } finally {
+    await card.close();
+    real.close();
+    await unit.close();
+  }
+});
+
+test('matf: a unit that does not answer the configuration request is not opened', async () => {
+  const silent = { netv21: async () => { throw new Error('did not answer'); } };
+  const card = new MatfCard({ link: silent, model: MODELS.find((x) => x.id === 'matf'), report() {} });
+  await assert.rejects(card.open(), /did not answer with its configuration/);
+  await card.close();
+});
+
 /** The alarm reader on a fake unit, with what it reported merged. */
 async function withAlarms(opts, fn) {
   const unit = await matfUnit(opts);
@@ -440,7 +524,7 @@ test('matf alarms: an address whose errors are pending has its queue read', asyn
   });
 });
 
-test('matf alarms: reset sends type, code and index of each alarm listed to its own address, then reads again', async () => {
+test('matf alarms: reset sends type, code and index of each alarm listed to its own address, then reads their types again', async () => {
   const start = [
     { addr: 4, type: 5, code: 1, index: 1, active: false, count: 2 },
     { addr: 0, type: 6, code: 9, index: 0, active: true, count: 3 },
@@ -451,7 +535,12 @@ test('matf alarms: reset sends type, code and index of each alarm listed to its 
     await alarms.set({ propertyId: 'alarmReset', value: true });
     const resets = unit.log.filter((e) => e.group === 0x43 && e.cmd === 6).map((e) => [e.dst, [...e.payload]]);
     assert.deepEqual(resets, [[0, [6, 9, 0]], [4, [5, 1, 1]]]);
-    // the alarm that was no longer active is gone; the one still active is still listed
+    // each type that held a reset alarm is read again at its address, after the resets
+    const log = unit.log.filter((e) => e.group === 0x43);
+    const lastReset = log.map((e) => e.cmd).lastIndexOf(6);
+    assert.deepEqual(log.slice(lastReset + 1).filter((e) => e.cmd === 2).map((e) => [e.dst, e.payload[0]]), [[0, 6], [4, 5]]);
+    // the list is then whatever the unit answers. What a real unit does with a reset is not known: this stand-in
+    // drops an alarm that is no longer active and clears the count of an active one
     assert.equal(seen.alarmList, 'Main: AC-IN supply lost');
     assert.equal(seen.alarmReset, false);
     // switching the control off sends nothing

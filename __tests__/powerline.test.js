@@ -14,13 +14,24 @@ import { fakeAntenna, netv21AntennaHandler } from '../driver/fake/xfa-fake.js';
 import { GROUP, SYSTEM } from '../driver/wire/netv21.js';
 import {
   PowerLineHost, XfaDevice, busIdHex, decodeFiltersInfo, decodeGainInfo, decodeTunableInfo, decodeFilterTypeNames, decodeStatus,
-  encodeName, decodeSerial, cleanName, replyTimeoutFor, listHostAntennas,
+  encodeName, decodeSerial, cleanName, nameProblem, replyTimeoutFor, listHostAntennas, describePlCode, hostInputName, isAntennaType,
 } from '../driver/powerline/index.js';
 
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 
+/** Waits until cond() holds, or fails after ms. */
+async function until(cond, what, ms = 8000) {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    if (await cond()) return;
+    if (Date.now() > deadline) assert.fail(`timed out waiting for ${what}`);
+    await delay(20);
+  }
+}
+
 async function withHost(antennas, fn, { model = 'matf', name = 'MATF', ...hostOptions } = {}) {
-  const handler = netv21AntennaHandler(antennas, hostOptions);
+  // the simulated MATF passes antenna messages on only between begin and end
+  const handler = netv21AntennaHandler(antennas, { beginEnd: name === 'MATF', ...hostOptions });
   const unit = await startFakeUnit({ model, name, extra: handler });
   const link = new Link({ host: '127.0.0.1', port: unit.port, timeoutMs: 600 });
   try {
@@ -46,6 +57,15 @@ test('info blobs decode: gain, tuning and filter ranges, status', () => {
   assert.equal(decodeSerial(Buffer.from('AB\0CD     ', 'latin1')), 'ABCD');
   assert.equal(decodeSerial(Buffer.from('ABCDEFGHI', 'latin1')), null, 'fewer than ten bytes is no serial');
   assert.equal(cleanName('a-b_c 9!?é.'), 'a-b_c 9');
+  assert.equal(nameProblem('a-b_c 9'), null);
+  assert.equal(nameProblem(' ROOF 1 '), null, 'blanks are legal anywhere');
+  assert.match(nameProblem('ROOF-LEFT'), /at most 8/);
+  assert.match(nameProblem('ab#c'), /letters, digits/);
+  assert.match(nameProblem('é'), /letters, digits/);
+  assert.deepEqual([1, 2, 3, 4].map((i) => hostInputName('SPL2208', i)), ['1A', '1B', '2A', '2B']);
+  assert.deepEqual([1, 2, 3].map((i) => hostInputName('bflx2', i)), ['A', 'B', null]);
+  assert.equal(hostInputName('MATF', 3), 3);
+  assert.deepEqual([0, 1, 2, 3, 4].map(isAntennaType), [false, true, true, true, false]);
   assert.deepEqual([...encodeName('ROOF-LEFT-1')], [...Buffer.from('ROOF-LEF\0', 'latin1')], 'a name is eight characters and a terminator');
   assert.equal(encodeName('A').length, 9);
   assert.equal(replyTimeoutFor(300), 1500);
@@ -63,16 +83,17 @@ test('info blobs decode: gain, tuning and filter ranges, status', () => {
   assert.equal(busIdHex(0xabc), '00000abc');
 });
 
-test('a NETv21 host lists its antennas by input, side, type and bus id', async () => {
+test('a NETv21 host lists its antennas by input, side and bus id', async () => {
   const bfa = fakeAntenna({ model: 'bfa', busId: 0x11223344, input: 2, side: 'B' });
   const lfa = fakeAntenna({ model: 'lfa', busId: 0x55667788, input: 1 });
   await withHost([bfa, lfa], async (_unit, link) => {
     const host = new PowerLineHost(link);
     const list = await host.list();
-    assert.deepEqual(list.map((d) => [d.input, d.index, d.side, d.model, d.busId]), [
-      [1, 0, 'A', 'lfa', 0x55667788],
-      [2, 0, 'B', 'bfa', 0x11223344],
+    assert.deepEqual(list.map((d) => [d.input, d.index, d.side, d.busId]), [
+      [1, 0, 'A', 0x55667788],
+      [2, 0, 'B', 0x11223344],
     ]);
+    assert.ok(list.every((d) => !('model' in d)), 'the list does not say which model an antenna is');
     assert.equal((await host.find(0x11223344)).input, 2);
     assert.equal(await host.find(0x99), null);
   });
@@ -147,12 +168,20 @@ test('the antenna device reads its settings and ranges, and writes, clamps and s
     await dev.set({ propertyId: 'DisplayColorMode', value: 'White' });
     assert.equal(bfa.get('DisplayColorMode'), 1);
     assert.equal(lastUnit(states).DisplayColorMode, 'White');
-    await dev.set({ propertyId: 'Name', value: 'ROOF-LEFT-1' });
+    assert.deepEqual(props.get('Name').value, { type: 'string', maxLength: 8, pattern: '^[A-Za-z0-9_ -]*$' });
+    await dev.set({ propertyId: 'Name', value: 'ROOF-LEF' });
     assert.equal(bfa.get('Name'), 'ROOF-LEF');
-    // characters the antenna does not take are dropped, not refused; blanks are legal and do not fail the read-back
+    // a name that is too long, or has characters the antenna does not take, is refused: nothing is written or saved
+    const nameWrites = () => bfa.log.filter((l) => l.cmd === 27 && l.payload.length > 5 && l.payload.readUInt32LE(1) === 0);
+    const nameWrite = () => nameWrites().at(-1).payload.subarray(5);
+    const [writes, saved] = [nameWrites().length, bfa.state.saves];
+    await assert.rejects(dev.set({ propertyId: 'Name', value: 'ROOF-LEFT-1' }), (e) => e.status === 400 && /at most 8/.test(e.message));
+    await assert.rejects(dev.set({ propertyId: 'Name', value: 'ab#c é!' }), (e) => e.status === 400 && /letters, digits/.test(e.message));
+    await assert.rejects(dev.set({ propertyId: 'channelName', channelIndex: 1, value: 'MAST/2' }), (e) => e.status === 400);
+    assert.deepEqual([nameWrites().length, bfa.state.saves, bfa.get('Name')], [writes, saved, 'ROOF-LEF']);
+    // blanks are legal and do not fail the read-back
     const saves = bfa.state.saves;
-    await dev.set({ propertyId: 'Name', value: 'ab#c é!' });
-    const nameWrite = () => bfa.log.filter((l) => l.cmd === 27 && l.payload.length > 5 && l.payload.readUInt32LE(1) === 0).at(-1).payload.subarray(5);
+    await dev.set({ propertyId: 'Name', value: 'abc ' });
     assert.deepEqual([...nameWrite()], [...Buffer.from('abc \0\0\0\0\0', 'latin1')]);
     assert.equal(lastUnit(states).Name, 'abc');
     assert.equal(bfa.state.saves, saves + 1, 'a name with a trailing blank is still saved');
@@ -244,7 +273,9 @@ test('the firmware is read in the unit\'s byte order and gates what older antenn
   });
 });
 
-test('a host is opened and asked for its power-line timeout once; a MATF brackets each antenna', async () => {
+// The simulated MATF answers for an antenna only between begin and end; that gate is the simulator's own.
+// What is checked here is what is sent, and in which order.
+test('a host is opened once; a MATF is not asked for a power-line timeout, and each antenna is bracketed', async () => {
   const a = fakeAntenna({ model: 'bfa', busId: 0x71, input: 2 });
   await withHost([a], async (unit, link, host) => {
     const dev = new XfaDevice({ link, model: modelById('bfa'), report: () => {}, busId: 0x71, statusEveryMs: 0 });
@@ -253,9 +284,11 @@ test('a host is opened and asked for its power-line timeout once; a MATF bracket
     assert.equal(sys.length, 1, 'the host gets its own OPEN once');
     const first = unit.log.findIndex((l) => l.group === GROUP.POWER_LINE);
     assert.ok(unit.log.findIndex((l) => l.group === GROUP.SYSTEM && l.cmd === SYSTEM.OPEN) < first, 'before the first power-line command');
-    assert.equal(host.log.filter((l) => l.cmd === 0).length, 1);
-    assert.equal(host.log.find((l) => l.cmd === 0).payload.length, 0, 'a MATF keeps its timeout: it is only read');
+    assert.equal(host.log.filter((l) => l.cmd === 0).length, 0, 'a MATF is neither asked for its power-line timeout nor set to one');
     assert.equal(dev.host.timeoutMs, 1500);
+    // the antenna is asked what it is before anything is read from it
+    const plCmds = a.log.map((l) => l.cmd);
+    assert.ok(plCmds.indexOf(2) >= 0 && plCmds.indexOf(2) < plCmds.indexOf(27), 'ID before the first parameter read');
     // begin [input - 1, index] comes before the antenna's OPEN
     const begin = host.log.findIndex((l) => l.cmd === 8);
     assert.deepEqual([...host.log[begin].payload], [1, 0]);
@@ -270,6 +303,8 @@ test('a host is opened and asked for its power-line timeout once; a MATF bracket
   });
 });
 
+// How a real host answers for an antenna during a scan is not known; the driver does not wait for such an answer:
+// it asks the host whether it is scanning and stays away meanwhile.
 test('an antenna is left alone while its host scans, and found again afterwards', async () => {
   const a = fakeAntenna({ model: 'bfa', busId: 0x91, input: 1 });
   const antennas = [a];
@@ -311,6 +346,7 @@ test('two entries with one bus id are told apart by input', async () => {
   });
 });
 
+// The place of an antenna is checked against the host's list before each refresh and change, by bus id.
 test('an antenna is found again by bus id after its host renumbers the input', async () => {
   const target = fakeAntenna({ model: 'adfa', busId: 0xfeed0001, input: 2 });
   const antennas = [target];
@@ -339,7 +375,7 @@ test('an antenna that is no longer listed fails to open with a clear reason', as
 
 test('discovery lists a host and then each antenna on its inputs', async () => {
   const a = fakeAntenna({ model: 'bfa', busId: 0x00000042, input: 4, side: 'B' });
-  const unit = await startFakeUnit({ model: 'matf', name: 'MATF', extra: netv21AntennaHandler([a]) });
+  const unit = await startFakeUnit({ model: 'matf', name: 'MATF', extra: netv21AntennaHandler([a], { beginEnd: true }) });
   try {
     const found = await probeUnit('127.0.0.1', unit.port);
     assert.deepEqual(found.map((f) => [f.model.id, f.busId, f.input, f.side]), [['matf', undefined, undefined, undefined], ['bfa', 0x42, 4, 'B']]);
@@ -352,7 +388,7 @@ test('discovery lists a host and then each antenna on its inputs', async () => {
 test('an antenna opens through the shell from its id alone and shares the host connection', async () => {
   const handle = await (await import('../main.js')).default;
   const a = fakeAntenna({ model: 'bfa', busId: 0x00c0ffee, input: 1, seed: { Name: 'MAST' } });
-  const unit = await startFakeUnit({ model: 'matf', name: 'MATF', extra: netv21AntennaHandler([a]) });
+  const unit = await startFakeUnit({ model: 'matf', name: 'MATF', extra: netv21AntennaHandler([a], { beginEnd: true }) });
   const id = `net:127.0.0.1:${unit.port}~00c0ffee`;
   const path = `/devices/${encodeURIComponent(id)}`;
   const req = async (method, p, body) => {
@@ -516,4 +552,270 @@ test('the antenna card shows gain with its sign, and the band of the tunable fil
     assert.equal(card().filter, '590-630 MHz', 'the band follows the tuning');
     await dev.close();
   });
+});
+
+// ---- model, session and reachability rules ----
+
+test('the model of a listed antenna comes from its own ID reply, not from the type byte of the list', async () => {
+  // type bytes that follow no model order, and two entries that are not powered antennas
+  const bfa = fakeAntenna({ model: 'bfa', busId: 0xa1, input: 1, type: 3 });
+  const lfa = fakeAntenna({ model: 'lfa', busId: 0xa2, input: 2, type: 3 });
+  const adfa = fakeAntenna({ model: 'adfa', busId: 0xa3, input: 3, type: 1 });
+  const other = fakeAntenna({ model: 'bfa', busId: 0xa4, input: 4, type: 4 });
+  const none = fakeAntenna({ model: 'bfa', busId: 0xa5, input: 4, type: 0 });
+  await withHost([bfa, lfa, adfa, other, none], async (_unit, link) => {
+    const host = new PowerLineHost(link, { name: 'MATF' });
+    assert.deepEqual((await host.list()).map((d) => d.busId), [0xa1, 0xa2, 0xa3], 'only entries of type 1, 2 or 3 are powered antennas');
+    assert.equal((await host.identify(2, 0)).name, 'LFA');
+    const found = await listHostAntennas(link, modelById('matf') ?? { id: 'matf' }, modelById, (m) => m.id);
+    assert.deepEqual(found.map((f) => [f.model.id, f.busId]), [['bfa', 0xa1], ['lfa', 0xa2], ['adfa', 0xa3]]);
+  });
+});
+
+test('an antenna that names another model, or none, is not opened and not offered', async () => {
+  const wrong = fakeAntenna({ model: 'bfa', busId: 0xa6, input: 1, idName: 'LFA' });
+  const mute = fakeAntenna({ model: 'bfa', busId: 0xa7, input: 2, idName: null });
+  const strange = fakeAntenna({ model: 'bfa', busId: 0xa8, input: 3, idName: 'XYZ' });
+  await withHost([wrong, mute, strange], async (_unit, link, host) => {
+    const a = new XfaDevice({ link, model: modelById('bfa'), report: () => {}, busId: 0xa6, statusEveryMs: 0 });
+    await assert.rejects(a.open(), /expected BFA, the antenna identifies as LFA/);
+    await a.close();
+    assert.equal(wrong.state.open, false, 'it is closed again');
+    assert.equal(host.begun.size, 0, 'and its bracket on the host is ended');
+    const b = new XfaDevice({ link, model: modelById('bfa'), report: () => {}, busId: 0xa7, statusEveryMs: 0 });
+    await assert.rejects(b.open(), /did not say what it is/);
+    await b.close();
+    assert.ok(!wrong.log.some((l) => l.cmd === 27) && !mute.log.some((l) => l.cmd === 27), 'no setting is read from or written to either');
+    // discovery offers the first as what it says it is, and leaves the other two out
+    const found = await listHostAntennas(link, modelById('matf') ?? { id: 'matf' }, modelById, (m) => m.id);
+    assert.deepEqual(found.map((f) => [f.model.id, f.busId]), [['lfa', 0xa6]]);
+  });
+});
+
+test('listing the antennas of a host leaves the bracket of an open antenna alone', async () => {
+  const a = fakeAntenna({ model: 'bfa', busId: 0xa9, input: 1 });
+  const b = fakeAntenna({ model: 'lfa', busId: 0xaa, input: 2 });
+  await withHost([a, b], async (_unit, link, host) => {
+    const dev = new XfaDevice({ link, model: modelById('bfa'), report: () => {}, busId: 0xa9, statusEveryMs: 0 });
+    await dev.open();
+    const found = await listHostAntennas(link, modelById('matf') ?? { id: 'matf' }, modelById, (m) => m.id);
+    assert.deepEqual(found.map((f) => f.model.id), ['bfa', 'lfa']);
+    assert.deepEqual([...host.begun], ['0.0'], 'the open antenna is still between begin and end; the other is not');
+    assert.ok(!host.log.some((l) => l.cmd === 9 && l.payload[0] === 0), 'no end was sent for the open antenna');
+    await dev.refresh();
+    await dev.close();
+    assert.equal(host.begun.size, 0);
+  });
+});
+
+test('nothing is asked of the antennas for discovery while the host scans', async () => {
+  const a = fakeAntenna({ model: 'bfa', busId: 0xab, input: 1 });
+  await withHost([a], async (_unit, link, host) => {
+    host.scanning = true;
+    assert.deepEqual(await listHostAntennas(link, modelById('matf') ?? { id: 'matf' }, modelById, (m) => m.id), []);
+    assert.equal(a.log.length, 0);
+  });
+});
+
+test('a unit that is taken up as a host model but does not carry antenna messages is not asked for antennas', async () => {
+  const a = fakeAntenna({ model: 'bfa', busId: 0xac, input: 1 });
+  await withHost([a], async (unit, link, host) => {
+    const before = unit.log.length;
+    assert.deepEqual(await listHostAntennas(link, { id: 'bflx2' }, modelById, (m) => m.id, 'PFL-T'), []);
+    assert.equal(unit.log.length, before, 'nothing was sent to it');
+    assert.equal(host.log.length, 0);
+  }, { name: 'PFL-T' });
+});
+
+test('a host whose session does not open says so, and is tried again by the next command', async () => {
+  const a = fakeAntenna({ model: 'bfa', busId: 0xad, input: 1 });
+  const pl = netv21AntennaHandler([a], { beginEnd: false, timeoutMs: 900 });
+  let refuse = true;
+  const sent = [];
+  const extra = (req) => {
+    if (req.group === GROUP.SYSTEM && req.cmd === SYSTEM.OPEN) { sent.push(req.payload.toString('latin1')); return Buffer.from([refuse ? 1 : 0]); }
+    return pl(req);
+  };
+  const unit = await startFakeUnit({ model: modelById('spl2208') ? 'spl22xx' : 'matf', name: 'SPL2208', extra });
+  const link = new Link({ host: '127.0.0.1', port: unit.port, timeoutMs: 600 });
+  try {
+    await link.connect();
+    const host = new PowerLineHost(link, { name: 'SPL2208', password: 'TESTPW' });
+    await assert.rejects(host.prepare(), /did not open a session/);
+    await assert.rejects(host.list(), /did not open a session/);
+    await assert.rejects(host.send(1, 0, 7), /did not open a session/);
+    assert.equal(pl.state.log.length, 0, 'no power-line command reaches a host that is not open');
+    const dev = new XfaDevice({ link, model: modelById('bfa'), report: () => {}, busId: 0xad, password: 'TESTPW', statusEveryMs: 0 });
+    await assert.rejects(dev.open(), /did not open a session/);
+    assert.ok(sent.length >= 4 && sent.every((w) => w === 'TESTPW'), 'each attempt opens with the unit password');
+    // once the host opens, the next command prepares it: its timeout is read and set
+    refuse = false;
+    assert.equal(await host.prepare(), true);
+    assert.equal(pl.state.timeoutMs, 500);
+    assert.equal(host.timeoutMs, 1950);
+    const opensNow = sent.length;
+    assert.equal((await host.list()).length, 1);
+    assert.equal(sent.length, opensNow, 'an open host is not opened again');
+  } finally {
+    link.close();
+    await unit.close();
+  }
+});
+
+test('a host is opened and prepared again after its connection was replaced', async () => {
+  const a = fakeAntenna({ model: 'bfa', busId: 0xae, input: 1 });
+  await withHost([a], async (unit, link, host) => {
+    const opens = () => unit.log.filter((l) => l.group === GROUP.SYSTEM && l.cmd === SYSTEM.OPEN).length;
+    const writes = () => host.log.filter((l) => l.cmd === 0 && l.payload.length === 2).length;
+    await new PowerLineHost(link, { name: 'SPL2208' }).prepare();
+    assert.deepEqual([opens(), writes()], [1, 1]);
+    unit.dropConnections();
+    await until(() => !link.connected, 'the connection to drop');
+    host.timeoutMs = 900; // the unit restarted: its own timeout is back at another value
+    await link.connect();
+    const again = new PowerLineHost(link, { name: 'SPL2208' });
+    assert.equal(await again.prepare(), true);
+    assert.deepEqual([opens(), writes()], [2, 2], 'opened and set up over the new connection');
+    assert.equal(host.timeoutMs, 500);
+  }, { name: 'SPL2208', beginEnd: false, timeoutMs: 900 });
+});
+
+test('a host object made for a unit whose session is open already does not open it again', async () => {
+  await withHost([], async (unit, link) => {
+    const opens = () => unit.log.filter((l) => l.group === GROUP.SYSTEM && l.cmd === SYSTEM.OPEN).length;
+    const host = new PowerLineHost(link, { name: 'spl2208', sessionOpen: true });
+    assert.equal(await host.scanning({ fresh: true }), false);
+    // an antenna behind the same connection shares what is known about the host
+    await new PowerLineHost(link, { name: 'SPL2208' }).prepare();
+    assert.equal(opens(), 0);
+  }, { name: 'SPL2208', beginEnd: false });
+});
+
+test('a fiber link is asked how it is set up each time until it answers; only a transmitting one powers antennas', async () => {
+  const a = fakeAntenna({ model: 'bfa', busId: 0xaf, input: 2 });
+  const pl = netv21AntennaHandler([a], { beginEnd: false });
+  let config = null; // no answer yet
+  const extra = (req) => (req.group === GROUP.SYSTEM && req.cmd === SYSTEM.CONFIG ? (config ? Buffer.from(config) : { code: 6 }) : pl(req));
+  const unit = await startFakeUnit({ model: modelById('spl2208') ? 'spl22xx' : 'matf', name: 'BFLT2', extra });
+  const link = new Link({ host: '127.0.0.1', port: unit.port, timeoutMs: 600 });
+  try {
+    await link.connect();
+    const host = new PowerLineHost(link, { name: 'BFLT2' });
+    await assert.rejects(host.prepare(), /did not report its configuration/);
+    assert.equal(pl.state.log.length, 0, 'no power-line command is sent to a link whose kind is not known');
+    config = [1, 2, 1, 2]; // transmitting
+    assert.equal(await host.prepare(), true, 'a missed answer is not held against the link');
+    assert.equal(pl.state.log.filter((l) => l.cmd === 0 && l.payload.length === 0).length, 1, 'its power-line timeout is read');
+    assert.equal(pl.state.log.filter((l) => l.cmd === 0 && l.payload.length === 2).length, 0, 'and not set');
+    const states = [];
+    const dev = new XfaDevice({ link, model: modelById('bfa'), report: (k, v) => states.push([k, v]), busId: 0xaf, statusEveryMs: 0 });
+    await dev.open();
+    await dev.refresh();
+    assert.equal(lastUnit(states).HostInput, 'B', 'a fiber link names its inputs A and B');
+    assert.equal(dev.properties().find((p) => p.id === 'HostInput').value.type, 'string');
+    await dev.close();
+  } finally {
+    link.close();
+    await unit.close();
+  }
+  // a receiving link
+  const rx = await startFakeUnit({ model: modelById('spl2208') ? 'spl22xx' : 'matf', name: 'BFLR2', extra: netv21AntennaHandler([a], { beginEnd: false, config: [1, 2, 2, 2] }) });
+  const link2 = new Link({ host: '127.0.0.1', port: rx.port, timeoutMs: 600 });
+  try {
+    await link2.connect();
+    const host = new PowerLineHost(link2, { name: 'BFLR2' });
+    assert.equal(await host.prepare(), false);
+    assert.deepEqual(await host.list(), []);
+  } finally {
+    link2.close();
+    await rx.close();
+  }
+});
+
+test('an antenna that leaves its host\'s list, or stops answering, is reported as not connected until it is back', async () => {
+  const a = fakeAntenna({ model: 'lfa', busId: 0xb5, input: 1, seed: { Name: 'MAST' } });
+  const antennas = [a];
+  await withHost(antennas, async (_unit, link) => {
+    const states = [];
+    const connection = () => states.filter(([k]) => k === 'connection').at(-1)?.[1];
+    const dev = new XfaDevice({ link, model: modelById('lfa'), report: (k, v) => states.push([k, v]), busId: 0xb5, statusEveryMs: 0 });
+    await dev.open();
+    await dev.refresh();
+    assert.deepEqual(connection(), { connected: true });
+    // unplugged, and the host has dropped it from its list
+    antennas.length = 0;
+    await assert.rejects(dev.refresh(), /not listed by its host/);
+    assert.deepEqual(connection(), { connected: false });
+    await assert.rejects(dev.set({ propertyId: 'Gain', value: 3 }), /not listed by its host/);
+    antennas.push(a);
+    await dev.refresh();
+    assert.deepEqual(connection(), { connected: true });
+    // still listed, but it gives no status
+    const handle = a.handle;
+    a.handle = (cmd, payload) => (cmd === 7 ? { code: 13 } : handle(cmd, payload));
+    await dev.pollStatus();
+    assert.deepEqual(connection(), { connected: false });
+    a.handle = handle;
+    await dev.pollStatus();
+    assert.deepEqual(connection(), { connected: true });
+    await dev.close();
+  }, { name: 'SPL2208', beginEnd: false });
+});
+
+test('a value that is no number is refused, not written as the lowest', async () => {
+  const a = fakeAntenna({ model: 'bfa', busId: 0xb6, input: 1 });
+  await withHost([a], async (_unit, link) => {
+    const dev = new XfaDevice({ link, model: modelById('bfa'), report: () => {}, busId: 0xb6, statusEveryMs: 0 });
+    await dev.open();
+    for (const id of ['DisplayBrightness', 'DisplayTimeout', 'Gain', 'TunableFilterFreq']) {
+      for (const value of ['abc', '', null, undefined, {}]) {
+        await assert.rejects(dev.set({ propertyId: id, value }), (e) => e.status === 400, `${id} ${JSON.stringify(value)}`);
+      }
+    }
+    assert.deepEqual([a.get('DisplayBrightness'), a.get('DisplayTimeout'), a.get('Gain'), a.get('TunableFilterFreq')], [5, 30, 10, 600]);
+    assert.equal(a.state.saves, 0);
+    await dev.set({ propertyId: 'DisplayBrightness', value: '7' });
+    assert.equal(a.get('DisplayBrightness'), 7);
+    await dev.close();
+  }, { name: 'SPL2208', beginEnd: false });
+});
+
+test('an antenna\'s answer codes are described in the antenna\'s own terms', async () => {
+  const a = fakeAntenna({ model: 'bfa', busId: 0xb7, input: 1 });
+  await withHost([a], async (_unit, link) => {
+    const host = new PowerLineHost(link, { name: 'SPL2208' });
+    const handle = a.handle;
+    a.handle = () => ({ code: 15 });
+    await assert.rejects(host.send(1, 0, 7), (e) => e.code === 15 && /communication closed/.test(e.message));
+    a.handle = handle;
+  }, { name: 'SPL2208', beginEnd: false });
+  assert.equal(describePlCode(3), 'invalid message size');
+  assert.equal(describePlCode(9), 'communication closed');
+  assert.equal(describePlCode(12), 'device not present (address error)');
+  assert.equal(describePlCode(13), 'communication timeout');
+  assert.equal(describePlCode(16), 'parameter locked');
+  assert.equal(describePlCode(40), 'unknown error');
+});
+
+test('the antenna products declare the name rule the antenna has', async () => {
+  const { readFileSync } = await import('node:fs');
+  const manifest = JSON.parse(readFileSync(new URL('../soundbase-plugin.json', import.meta.url), 'utf8'));
+  for (const id of ['bfa', 'lfa', 'adfa']) {
+    assert.deepEqual(modelById(id).channelName, { maxLength: 8, allowsSpaces: true, allowedChars: '^[0-9A-Za-z_ -]*$' }, id);
+    const product = manifest.products.find((p) => p.model.id === id);
+    assert.deepEqual(product.channelName, modelById(id).channelName, `${id} in the manifest`);
+  }
+});
+
+test('an antenna opens its MATF with the unit password when one is set, else with the MATF\'s own', async () => {
+  const { DEFAULT_SESSION_PASSWORD } = await import('../driver/identify.js');
+  const a = fakeAntenna({ model: 'bfa', busId: 0xb8, input: 1 });
+  for (const password of ['', 'TESTPW']) {
+    await withHost([a], async (unit, link) => {
+      const dev = new XfaDevice({ link, model: modelById('bfa'), report: () => {}, busId: 0xb8, password, statusEveryMs: 0 });
+      await dev.open();
+      await dev.close();
+      assert.deepEqual(unit.log.filter((l) => 'open' in l).map((l) => l.open), [password || DEFAULT_SESSION_PASSWORD.matf]);
+    });
+  }
 });

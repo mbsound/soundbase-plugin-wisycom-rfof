@@ -12,6 +12,7 @@
 import { sameWidth } from '../textwidth.js';
 import { TableDevice } from './table-device.js';
 import { GROUP, SYSTEM } from '../wire/netv21.js';
+import { ResponseError } from '../link.js';
 import { ScanControl, SCAN_GROUP } from '../powerline/scan-control.js';
 import { MatfAlarms, ALARM_GROUP, ALARM_ADDRESS } from './matf-alarms.js';
 
@@ -52,16 +53,21 @@ function* chunks(p) {
   }
 }
 
+/** A configuration of which nothing is known. */
+const noConfig = () => ({ configured: null, detected: null, configuredOutput: null, detectedOutput: null, configuredConnection: null, detectedConnection: null, limits: {}, wavelengths: {} });
+
 /** The configuration reply: which board each slot was set up for and which is detected, and each optical board's wavelengths. */
 export function decodeMatfConfig(p) {
-  const out = { configured: null, detected: null, configuredOutput: null, detectedOutput: null, limits: {}, wavelengths: {} };
+  const out = noConfig();
   for (const [id, c] of chunks(p)) {
     if (id === 1 && c.length >= 22) {
       // eight input slots, two outputs and the connection board, as configured; then the same as detected
       out.configured = Array.from({ length: SLOTS }, (_, i) => c.readInt8(i));
       out.configuredOutput = [c.readInt8(8), c.readInt8(9)];
+      out.configuredConnection = c.readInt8(10);
       out.detected = Array.from({ length: SLOTS }, (_, i) => c.readInt8(11 + i));
       out.detectedOutput = [c.readInt8(19), c.readInt8(20)];
+      out.detectedConnection = c.readInt8(21);
     } else if (id === 3 && out.detected) {
       // two power limits for the unit, then four for each detected optical slot, in slot order
       let o = 4;
@@ -106,6 +112,19 @@ export function decodeMatfStatus(p) {
       };
     }
   }
+  return out;
+}
+
+/**
+ * The addresses whose alarms are read, from the configuration: the unit itself always; the connection board when it
+ * is detected (0); an input slot when it is configured for a board type (coaxial or optical), whatever is detected
+ * there; an output when one of the two output board types (0, 1) is detected there. With no configuration, the unit only.
+ */
+export function matfAlarmAddresses(config) {
+  const out = [ALARM_ADDRESS.MAIN];
+  if (config?.detectedConnection === 0) out.push(ALARM_ADDRESS.CONNECTION);
+  (config?.configured ?? []).forEach((t, i) => { if (t === BOARD.RF || isOptical(t)) out.push(ALARM_ADDRESS.INPUT_1 + i); });
+  (config?.detectedOutput ?? []).forEach((t, i) => { if (t === 0 || t === 1) out.push(ALARM_ADDRESS.OUTPUT_A + i); });
   return out;
 }
 
@@ -154,18 +173,21 @@ export class MatfCard {
       inputs: () => (this.config?.configured ?? []).map((t, i) => ({ t, i }))
         .filter(({ t, i }) => t === BOARD.RF && this.config.detected?.[i] === t).map(({ i }) => ({ label: String(i + 1), index: i })),
     });
-    // alarms are kept by the unit, its connection board, each input board detected and the two outputs
+    // alarms are kept by the unit and by the boards its configuration names
     this.alarms = new MatfAlarms({
       link: opts.link, report: opts.report, unitKey: UNIT_KEY, queueEveryMs: opts.alarmQueueEveryMs,
-      addresses: () => [ALARM_ADDRESS.MAIN, ALARM_ADDRESS.CONNECTION,
-        ...(this.config?.detected ?? []).map((t, i) => (t === BOARD.NOT_PRESENT || t === BOARD.ERROR ? null : ALARM_ADDRESS.INPUT_1 + i)).filter((x) => x !== null),
-        ALARM_ADDRESS.OUTPUT_A, ALARM_ADDRESS.OUTPUT_B],
+      addresses: () => matfAlarmAddresses(this.config),
     });
   }
 
+  /**
+   * The settings a unit has are fixed from its configuration when it is opened, so a unit that does not answer
+   * the configuration request is not opened: it would be shown without its board settings until opened again.
+   */
   async open() {
     await this.dev.open?.();
-    await this.#readConfig();
+    const answered = await this.#readConfig({ tries: 3 });
+    if (!answered) throw new Error(`${this.model.name} did not answer with its configuration`);
   }
 
   close() { return this.dev.close(); }
@@ -191,13 +213,17 @@ export class MatfCard {
   }
   takeScanFinished() { return this.scan.takeFinished(); }
 
-  async #readConfig() {
+  /** Reads the configuration; false when the unit did not answer the request (a refusal is an answer). */
+  async #readConfig({ tries = 1 } = {}) {
+    let answered = true;
     try {
-      this.config = decodeMatfConfig(await this.link.netv21(0, GROUP.SYSTEM, SYSTEM.CONFIG, null, { tries: 1, timeoutMs: 800 }));
-    } catch {
-      this.config = this.config ?? { configured: null, detected: null, configuredOutput: null, detectedOutput: null, limits: {}, wavelengths: {} };
+      this.config = decodeMatfConfig(await this.link.netv21(0, GROUP.SYSTEM, SYSTEM.CONFIG, null, { tries, timeoutMs: 800 }));
+    } catch (err) {
+      this.config = this.config ?? noConfig();
+      answered = err instanceof ResponseError;
     }
     this.#syncEntries();
+    return answered;
   }
 
   /**
@@ -260,11 +286,21 @@ export class MatfCard {
 
   /** The extended status, polled with the meters. */
   async pollStatus() {
-    const p = await this.link.netv21(0, GROUP.SYSTEM, SYSTEM.STATUS_EXT, null, { priority: true, tries: 1, timeoutMs: 700 });
+    let p;
+    try {
+      p = await this.link.netv21(0, GROUP.SYSTEM, SYSTEM.STATUS_EXT, null, { priority: true, tries: 1, timeoutMs: 700 });
+    } catch (err) {
+      // a unit that does not answer shows no readings, not the last ones it gave
+      this.status = null;
+      this.#publish();
+      throw err;
+    }
     this.status = decodeMatfStatus(p);
     this.#publish();
-    // a part of the status that says errors are pending has its alarm queue read
-    if (this.status?.errorsPending?.length) await this.alarms.readPending(this.status.errorsPending);
+    // a part of the status that says errors are pending has its alarm queue read, where that address keeps alarms
+    const kept = matfAlarmAddresses(this.config);
+    const pending = (this.status?.errorsPending ?? []).filter((addr) => kept.includes(addr));
+    if (pending.length) await this.alarms.readPending(pending);
     return true;
   }
 

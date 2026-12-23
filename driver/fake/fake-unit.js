@@ -10,6 +10,7 @@
 //   strictAddressing  // (default false) when true, a receiver's own parameters answer only at its bus address (1 + index),
 //                     // and the parameters the table marks `wdst` only at that address
 //   enforceVersions   // (default false) parameters newer than `firmware` answer with an error
+//   versionReply      // bytes answered to the application version request instead of the reply made from `firmware`
 //   unit.log    // every request: { dst, group, cmd, payload }
 //   unit.slots  // channel memory: 'group:channel' -> { flags, freqHz }
 //   channelMemory     // opt-in strict channel-memory model: { slots: { 'g:c': { flags, freqHz } }, ignoreWrite, refuseWrite,
@@ -26,7 +27,7 @@ import * as slip from '../wire/slip.js';
 import * as netv21 from '../wire/netv21.js';
 import { address, encodeValue, decodeValue, loadTable, supportedBy } from '../datalist/datalist.js';
 
-export async function startFakeUnit({ model, name, firmware = '1.0.0', host = '127.0.0.1', port = 0, seed = {}, statusExt = null, extra = null, systemConfig = null, openRefused = false, strictAddressing = false, enforceVersions = false, channelMemory = null } = {}) {
+export async function startFakeUnit({ model, name, firmware = '1.0.0', host = '127.0.0.1', port = 0, seed = {}, statusExt = null, extra = null, systemConfig = null, openRefused = false, strictAddressing = false, enforceVersions = false, channelMemory = null, versionReply = null } = {}) {
   const table = loadTable(model);
   const byAddr = new Map(); // base address -> param
   for (const p of table.params) byAddr.set(address(p.d, p.id), p);
@@ -62,6 +63,7 @@ export async function startFakeUnit({ model, name, firmware = '1.0.0', host = '1
   const valueAt = (p, a) => store.get(a) ?? toBytes(p, initial(p));
 
   function reply(sock, req, payload = Buffer.alloc(0), code = 0) {
+    // answers from the address it was asked at: this stand-in's own choice, which the plugin's connection relies on
     const m = netv21.build({ src: req.dst, dst: req.src, token: req.token, status: 0x40 | code, group: req.group, cmd: req.cmd, payload });
     sock.write(slip.encode(m));
   }
@@ -83,6 +85,7 @@ export async function startFakeUnit({ model, name, firmware = '1.0.0', host = '1
       }
       if (req.cmd === netv21.SYSTEM.APP_VERSION) {
         // [rc, minor, major, 0], or for the MATF [rc, patch, minor, major, flags]; rc 255 = release
+        if (versionReply) return reply(sock, req, Buffer.from(versionReply));
         const [maj = 1, min = 0, pat = 0] = String(firmware).split('.').map(Number);
         return reply(sock, req, Buffer.from(model === 'matf' ? [0xff, pat, min, maj, 2] : [0xff, min, maj, 0]));
       }
@@ -207,7 +210,10 @@ export async function startFakeUnit({ model, name, firmware = '1.0.0', host = '1
   };
 }
 
-/** Answers Tibbo echo and status on a UDP port, the way an Ethernet module does. */
+/**
+ * Answers Tibbo echo and status on a UDP port, the way an Ethernet module does. In the status reply only the
+ * first field (the address that holds the data connection) is read by the plugin; the rest is filler.
+ */
 export async function startFakeEthernetModule({ dataPort, peerIp = '0.0.0.0', connected = false, deviceName = 'Unit', host = '127.0.0.1' } = {}) {
   const sock = dgram.createSocket('udp4');
   sock.on('message', (buf, rinfo) => {

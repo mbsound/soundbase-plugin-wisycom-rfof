@@ -2,7 +2,7 @@
   "manifestVersion": 1,
   "id": "wisycom-rfof",
   "name": "Wisycom RFoF",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "license": "MIT",
   "platforms": [
     "darwin-arm64",
@@ -17,9 +17,9 @@
     }
   ],
   "contract": {
-    "core": "1.5",
+    "core": "1.6",
     "modules": {
-      "ChannelMonitoring": "1.2",
+      "ChannelMonitoring": "1.3",
       "PropertyControl": "1.1"
     }
   },
@@ -1558,7 +1558,6 @@
       "capabilities": {
         "deviceProperties": true,
         "name": true,
-        "frequency": true,
         "meters": true
       },
       "traits": {
@@ -1864,7 +1863,6 @@
       "capabilities": {
         "deviceProperties": true,
         "name": true,
-        "frequency": true,
         "meters": true
       },
       "traits": {
@@ -2175,9 +2173,9 @@
         "channelCount": 1
       },
       "channelName": {
-        "maxLength": 12,
+        "maxLength": 8,
         "allowsSpaces": true,
-        "allowedChars": "^[\\x20-\\x7E]*$"
+        "allowedChars": "^[0-9A-Za-z_ -]*$"
       },
       "layout": {
         "channel": [
@@ -2254,9 +2252,9 @@
         "channelCount": 1
       },
       "channelName": {
-        "maxLength": 12,
+        "maxLength": 8,
         "allowsSpaces": true,
-        "allowedChars": "^[\\x20-\\x7E]*$"
+        "allowedChars": "^[0-9A-Za-z_ -]*$"
       },
       "layout": {
         "channel": [
@@ -2320,9 +2318,9 @@
         "channelCount": 1
       },
       "channelName": {
-        "maxLength": 12,
+        "maxLength": 8,
         "allowsSpaces": true,
-        "allowedChars": "^[\\x20-\\x7E]*$"
+        "allowedChars": "^[0-9A-Za-z_ -]*$"
       },
       "layout": {
         "channel": [

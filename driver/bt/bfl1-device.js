@@ -9,7 +9,11 @@
 //   events    a status report can say that events are waiting: they are fetched, and each event names what
 //             to read again
 //   set       one setting written, then saved, then everything saved. A setting is not read back: the shown
-//             value follows the unit's answer, an event or a status report.
+//             value follows the unit's answer, an event or a status report. A write or a save the unit answers
+//             with an error, or does not answer, fails the change.
+//   answers   over Bluetooth a request can be ended by an acknowledgement to something else. The unit's own
+//             answer then arrives by itself: it is waited for, and it counts like any other. Whatever the unit
+//             sends is taken by its group and command, whenever it arrives.
 //
 // The pairing exchange belongs to the Bluetooth connection and is not part of this class.
 
@@ -46,6 +50,9 @@ export const TUNE_MIN = 460;
 export const TUNE_MAX = 740;
 
 const bad = (message) => Object.assign(new Error(message), { status: 400 });
+/** True for a failure that is the unit's doing (an error code, or no answer of its own) while the connection stands. */
+const unitSaysNo = (err) => err instanceof ResponseError || err?.unconfirmed === true;
+const hex = (n) => '0x' + n.toString(16).padStart(2, '0');
 const u16 = (v) => { const b = Buffer.alloc(2); b.writeUInt16LE(v & 0xffff); return b; };
 
 /** Characters up to the first zero byte, at most n of them, with blanks at the end cut. */
@@ -131,13 +138,17 @@ export function decodeStatus(p, transmitter) {
 const eventsWaiting = (p) => !!p && p.length >= 1 && (p[0] & 4) !== 0;
 
 export class Bfl1Device {
-  constructor({ link, model, report, statusQuietMs = STATUS_QUIET_MS }) {
+  constructor({ link, model, report, statusQuietMs = STATUS_QUIET_MS, answerMs = link.timeoutMs }) {
     this.link = link;
     this.model = model;
     this.report = report;
     this.transmitter = model.id === 'bflt1';
     this.channelCount = 1;
     this.statusQuietMs = statusQuietMs;
+    /** How long the unit's own answer is waited for once its request was ended by another acknowledgement. */
+    this.answerMs = answerMs;
+    /** The requests whose answer is still awaited, oldest first. */
+    this.waiting = [];
 
     this.id = null;
     this.serial = null;
@@ -175,12 +186,70 @@ export class Bfl1Device {
 
   // ---------------------------------------------------------------- wire
 
-  /** One request. An answer that carries an error code is null here; a unit that does not answer throws. */
-  async #ask(dst, group, cmd, payload = null) {
+  /**
+   * One request, and the unit's answer to it: resolves with the answer's payload. Throws a ResponseError when the
+   * answer carries an error code, an error marked `unconfirmed` when the request was ended by an acknowledgement
+   * to something else and the unit's own answer did not follow, and the Link's error when the unit does not
+   * answer at all. `mine(payload)` tells an answer to this request from one to another request of the same
+   * group and command.
+   */
+  async #exchange(group, cmd, payload = null, mine = null) {
+    const body = payload ?? Buffer.alloc(0);
+    const w = { group, cmd, body, mine, answer: undefined, wake: null, timer: null };
+    this.waiting.push(w);
+    const done = () => {
+      clearTimeout(w.timer);
+      const at = this.waiting.indexOf(w);
+      if (at >= 0) this.waiting.splice(at, 1);
+    };
     try {
-      return await this.link.netv21(dst, group, cmd, payload);
+      const p = await this.link.netv21(0, group, cmd, body);
+      if (p !== null && (!mine || mine(p))) {
+        done();
+        // a message of the same kind that came straight after the answer was not for this request
+        if (w.answer) this.#frame(w.answer);
+        return p;
+      }
+      // the answer to an earlier request of the same kind goes where it belongs; this one's is still to come
+      if (p !== null) this.#frame({ protocol: 'netv21', isAck: true, code: 0, group, cmd, payload: p });
+      const m = w.answer !== undefined ? w.answer : await new Promise((resolve) => {
+        w.wake = resolve;
+        w.timer = setTimeout(() => resolve(null), this.answerMs);
+      });
+      const what = `${this.link.host} NETv21 ${hex(group)}/${hex(cmd)} to 0`;
+      if (!m) throw Object.assign(new Error(`${what}: the unit did not answer`), { unconfirmed: true });
+      if (m.code !== 0) throw new ResponseError(m.code, what);
+      return m.payload;
+    } finally {
+      done();
+    }
+  }
+
+  /** True once the Link has let go of a waiting request: it is neither under way there nor still queued. */
+  #left(w) {
+    const { inFlight, queue } = this.link;
+    return inFlight?.req?.payload !== w.body && !queue?.some((j) => j.req?.payload === w.body);
+  }
+
+  /**
+   * Hands an acknowledgement to the oldest request that is waiting for one of its kind and has already left the
+   * Link (so was ended by something else). True when one took it.
+   */
+  #answers(m) {
+    const w = this.waiting.find((x) => x.answer === undefined && x.group === m.group && x.cmd === m.cmd
+      && (m.code !== 0 || !x.mine || x.mine(m.payload)) && this.#left(x));
+    if (!w) return false;
+    w.answer = m;
+    w.wake?.(m);
+    return true;
+  }
+
+  /** One request whose failure is carried on from: an error code, or no answer of the unit's own, is null here. */
+  async #ask(dst, group, cmd, payload = null, mine = null) {
+    try {
+      return await this.#exchange(group, cmd, payload, mine);
     } catch (err) {
-      if (err instanceof ResponseError) return null;
+      if (unitSaysNo(err)) return null;
       throw err;
     }
   }
@@ -189,12 +258,23 @@ export class Bfl1Device {
     return this.#ask(0, GROUP.CONTROL, CONTROL.AUTOSTATUS, Buffer.concat([Buffer.from([on ? 1 : 0]), u16(STATUS_PERIOD)]));
   }
 
+  /**
+   * True for a setting's answer that names this setting, and for a filter record this filter (an answer too
+   * short to name a setting passes).
+   */
+  #names(id, index) {
+    return (p) => p.length < 4 || (p.readUInt16LE(2) === id && (id !== PARAM.FILTER_RECORD || p[0] === (index & 0xff)));
+  }
+
   async #read(id, index = 0) {
-    const p = await this.#ask(0, GROUP.DATA_LIST, DATA_LIST.DATA, Buffer.concat([u16(index), u16(id)]));
+    const p = await this.#ask(0, GROUP.DATA_LIST, DATA_LIST.DATA, Buffer.concat([u16(index), u16(id)]), this.#names(id, index));
     if (p) await this.#value(p);
   }
 
-  /** Writes a setting at index 0, then saves it, then saves everything. */
+  /**
+   * Writes a setting at index 0, then saves it, then saves everything: all three are sent whatever the unit
+   * answers. Fails when the unit refuses the write or a save, or does not answer one of them itself.
+   */
   async #write(id, bytes) {
     let body = Buffer.concat([u16(id), bytes]);
     if (id === PARAM.NAME) {
@@ -202,17 +282,22 @@ export class Bfl1Device {
       body.copy(padded);
       body = padded;
     }
-    let refused = null;
-    try {
-      const p = await this.link.netv21(0, GROUP.DATA_LIST, DATA_LIST.DATA, Buffer.concat([u16(0), body]));
-      if (p) await this.#value(p);
-    } catch (err) {
-      if (!(err instanceof ResponseError)) throw err;
-      refused = err;
-    }
-    await this.#ask(0, GROUP.CONTROL, CONTROL.SAVE, u16(id));
-    await this.#ask(0, GROUP.CONTROL, CONTROL.SAVE_ALL);
-    if (refused) throw refused;
+    let failed = null;
+    const step = async (what, send) => {
+      try {
+        return await send();
+      } catch (err) {
+        if (!unitSaysNo(err)) throw err;
+        const why = err instanceof ResponseError ? err.message.replace(/^.*: /, '') : 'the unit did not confirm it';
+        failed ??= what === 'write' ? err : new Error(`${this.model.name}: the change was not saved in the unit (${why})`);
+        return null;
+      }
+    };
+    const p = await step('write', () => this.#exchange(GROUP.DATA_LIST, DATA_LIST.DATA, Buffer.concat([u16(0), body]), this.#names(id, 0)));
+    if (p) await this.#value(p);
+    await step('save', () => this.#exchange(GROUP.CONTROL, CONTROL.SAVE, u16(id)));
+    await step('save', () => this.#exchange(GROUP.CONTROL, CONTROL.SAVE_ALL));
+    if (failed) throw failed;
   }
 
   // ---------------------------------------------------------------- start
@@ -221,20 +306,15 @@ export class Bfl1Device {
     this.link.on('event', this.onFrame);
     this.link.on('unsolicited', this.onFrame);
     try {
-      await this.link.netv21(0, GROUP.SYSTEM, SYSTEM.OPEN, null);
+      await this.#exchange(GROUP.SYSTEM, SYSTEM.OPEN);
     } catch (err) {
       throw new Error(`${this.link.host} did not open a session (${err.message})`);
     }
     await this.#autostatus(false);
 
-    this.#config(await this.#ask(0, GROUP.SYSTEM, SYSTEM.CONFIG));
-    this.id = decodeId(await this.#ask(0, GROUP.SYSTEM, SYSTEM.ID));
-    const serial = await this.#ask(0, GROUP.SYSTEM, SYSTEM.SERIAL);
-    if (serial) this.serial = text(serial, 0, serial.length);
-    const product = await this.#ask(0, GROUP.SYSTEM, SYSTEM.PRODUCT_NAME);
-    if (product) this.productName = text(product, 0, product.length);
-    this.versions.app = decodeVersion(await this.#ask(0, GROUP.SYSTEM, SYSTEM.APP_VERSION))?.text ?? null;
-    this.versions.boot = decodeVersion(await this.#ask(0, GROUP.SYSTEM, SYSTEM.BOOT_VERSION))?.text ?? null;
+    for (const cmd of [SYSTEM.CONFIG, SYSTEM.ID, SYSTEM.SERIAL, SYSTEM.PRODUCT_NAME, SYSTEM.APP_VERSION, SYSTEM.BOOT_VERSION]) {
+      this.#system(cmd, await this.#ask(0, GROUP.SYSTEM, cmd));
+    }
 
     if (this.transmitter) {
       await this.#read(PARAM.FILTER_COUNT);
@@ -255,6 +335,22 @@ export class Bfl1Device {
     this.statusOn = false;
     this.link.off('event', this.onFrame);
     this.link.off('unsolicited', this.onFrame);
+    // nothing is waited for any longer
+    for (const w of this.waiting) { w.answer ??= null; w.wake?.(null); }
+  }
+
+  /** What the unit says about itself, by the command it answers. */
+  #system(cmd, p) {
+    if (!p) return;
+    switch (cmd) {
+      case SYSTEM.CONFIG: this.#config(p); break;
+      case SYSTEM.ID: this.id = decodeId(p); break;
+      case SYSTEM.SERIAL: this.serial = text(p, 0, p.length); break;
+      case SYSTEM.PRODUCT_NAME: this.productName = text(p, 0, p.length); break;
+      case SYSTEM.APP_VERSION: this.versions.app = decodeVersion(p)?.text ?? null; break;
+      case SYSTEM.BOOT_VERSION: this.versions.boot = decodeVersion(p)?.text ?? null; break;
+      default:
+    }
   }
 
   #config(p) {
@@ -267,12 +363,21 @@ export class Bfl1Device {
 
   // ---------------------------------------------------------------- what the unit says
 
-  /** Anything the unit sends that is not the answer to the request under way. */
+  /**
+   * Anything the unit sends that is not the answer to the request under way: the awaited answer to a request
+   * that was ended by something else, or a message taken by its group and command.
+   */
   #frame(m) {
-    if (m.protocol !== 'netv21' || m.code !== 0) return;
-    if (m.group === GROUP.SYSTEM && m.cmd === SYSTEM.STATUS_EXT) this.#status(m.payload);
-    else if (m.group === GROUP.SYSTEM && m.cmd === SYSTEM.EVENT) this.#events(m.payload).catch(() => {});
-    else if (m.group === GROUP.DATA_LIST && m.cmd === DATA_LIST.DATA) this.#value(m.payload).then(() => this.#publish()).catch(() => {});
+    if (m.protocol !== 'netv21') return;
+    if (m.isAck && this.#answers(m)) return;
+    if (m.code !== 0) return;
+    if (m.group === GROUP.SYSTEM) {
+      // either kind of status report shows that reports are coming
+      if (m.cmd === SYSTEM.STATUS) this.lastStatusAt = Date.now();
+      else if (m.cmd === SYSTEM.STATUS_EXT) this.#status(m.payload);
+      else if (m.cmd === SYSTEM.EVENT) this.#events(m.payload).catch(() => {});
+      else this.#system(m.cmd, m.payload);
+    } else if (m.group === GROUP.DATA_LIST && m.cmd === DATA_LIST.DATA) this.#value(m.payload).then(() => this.#publish()).catch(() => {});
   }
 
   #status(p) {
@@ -502,9 +607,9 @@ export class Bfl1Device {
         only(this.transmitter);
         if (ifb) throw bad('The filter frequency cannot be changed in IFB mode');
         if (!this.#tunable()) throw bad('This unit has no tunable filter');
-        const n = Number(value);
-        if (!Number.isFinite(n)) throw bad('The filter frequency is a number of MHz');
-        await this.#write(PARAM.TUNE_FREQ, u16(Math.min(TUNE_MAX, Math.max(TUNE_MIN, Math.round(n)))));
+        const n = typeof value === 'boolean' || value === null || value === '' ? NaN : Number(value);
+        if (!Number.isInteger(n) || n < TUNE_MIN || n > TUNE_MAX) throw bad(`The filter frequency is a whole number of MHz from ${TUNE_MIN} to ${TUNE_MAX}`);
+        await this.#write(PARAM.TUNE_FREQ, u16(n));
         break;
       }
       case 'opticalPower':

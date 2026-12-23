@@ -1,12 +1,15 @@
 // The BFLT1 and BFLR1 over Bluetooth: what they advertise, the pairing arithmetic, the Bluetooth worker as a
 // process of its own, the part of the plugin that looks after that process, and a unit found, paired, opened
 // and set through the adapter. A stand-in Bluetooth library takes the place of the real one throughout.
+//
+// What the tests settle about pairing is what the plugin sends and keeps. That a unit accepts the value sent,
+// and refuses everything as "closed" before it has, is how the stand-in unit is made.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync, existsSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, existsSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -213,11 +216,24 @@ test('ble: paired units are kept in one file in the plugin folder, and only in m
   assert.deepEqual(saved, { version: 1, units: { 241500001: { pc: 0xfffffffe, hash: 7 } } });
   // another run reads it back
   assert.deepEqual(new PairingStore(dir).get('241500001'), { pc: 0xfffffffe, hash: 7 });
+  // set() says whether the pairing reached the file
+  assert.equal(a.set('241500003', { pc: 3, hash: 4 }), true);
   const none = new PairingStore('');
   assert.equal(none.persistent, false);
-  none.set('x', { pc: 1, hash: 2 });
+  assert.equal(none.set('x', { pc: 1, hash: 2 }), false);
   assert.deepEqual(none.get('x'), { pc: 1, hash: 2 });
   assert.equal(new PairingStore('').get('x'), null);
+});
+
+test('ble: a pairing that cannot be written to the plugin folder is kept for the run only, and set() says so', () => {
+  // the folder's path is a plain file: nothing can be written under it
+  const blocked = join(tempDir(), 'plain-file');
+  writeFileSync(blocked, 'x');
+  const store = new PairingStore(blocked);
+  assert.equal(store.persistent, true, 'a folder was given');
+  assert.equal(store.set('241500001', { pc: 1, hash: 2 }), false, 'but the pairing did not reach a file');
+  assert.deepEqual(store.get('241500001'), { pc: 1, hash: 2 });
+  assert.equal(new PairingStore(blocked).get('241500001'), null);
 });
 
 // ---------------------------------------------------------------- the link rules
@@ -319,6 +335,50 @@ test('ble link: a request is sent five times a second and a half apart, and a un
   assert.equal(stream.destroyed, true);
 });
 
+test('ble: the unit\'s own answer to the connection request counts when it comes after another acknowledgement', async () => {
+  const { stream, link, say } = scripted({ ...LINK_RULES, timeoutMs: 300, silentRequests: 99 });
+  await link.connect();
+  const kept = { pc: 1, hash: 0x12345678 };
+  const report = () => say({ group: 0, cmd: 11, payload: Buffer.alloc(22) });
+  // an acknowledged report ends the request; then the unit refuses the pairing it was given before
+  let p = establish(link, { pairing: kept, name: 'the BFLT1', acceptMs: 500 });
+  await until(() => stream.written.length === 1, 'the connection request');
+  report();
+  say({ group: 6, cmd: 1, status: 0x40 | 9 });
+  await assert.rejects(p, (e) => e.forget === true && /no longer accepts this computer/.test(e.message));
+  // the same, and the unit refuses for another reason: the pairing is not forgotten
+  p = establish(link, { pairing: kept, name: 'the BFLT1', acceptMs: 500 });
+  await until(() => stream.written.length === 2, 'the connection request');
+  report();
+  say({ group: 6, cmd: 1, status: 0x40 | 10 });
+  await assert.rejects(p, (e) => e.forget === undefined && /refused the Bluetooth connection \(execution error\)/.test(e.message));
+  // the same, and the unit accepts
+  p = establish(link, { pairing: kept, name: 'the BFLT1', acceptMs: 500 });
+  await until(() => stream.written.length === 3, 'the connection request');
+  report();
+  say({ group: 6, cmd: 1 });
+  assert.deepEqual(await p, { pairing: kept, first: false });
+  // and no answer of the unit's own at all
+  p = establish(link, { pairing: kept, name: 'the BFLT1', acceptMs: 60 });
+  await until(() => stream.written.length === 4, 'the connection request');
+  report();
+  await assert.rejects(p, /did not accept the Bluetooth connection/);
+  link.close();
+});
+
+test('ble: waiting for approval ends when the connection is closed from this side', async () => {
+  const { stream, link } = scripted({ ...LINK_RULES, timeoutMs: 300 });
+  await link.connect();
+  const started = Date.now();
+  const p = establish(link, { name: 'the BFLT1', approvalMs: 30000 });
+  await until(() => stream.written.length === 1, 'the pairing request');
+  assert.deepEqual([stream.written[0].group, stream.written[0].cmd], [6, 0]);
+  link.close();
+  await assert.rejects(p, /was lost while waiting for approval/);
+  assert.ok(Date.now() - started < 5000, 'not after the approval time');
+  assert.equal(stream.listenerCount('close'), 1, 'only the Link still listens to the stream');
+});
+
 // ---------------------------------------------------------------- (c) the worker process
 
 /** The worker as a process, spoken to line by line. */
@@ -360,8 +420,14 @@ test('ble worker: scanning passes on only this maker\'s units', async () => {
       { id: 'headset', manufacturerData: '4c000215aabbcc', localName: 'Headset' },
       { id: 'by-data', manufacturerData: '380b00' },
       { id: 'short-data', manufacturerData: '38' },
-      { id: 'by-service', serviceUuids: ['331a36f5245945ea9d956142f0c4b307'] },
-      { id: 'by-service-2', serviceUuids: ['F5361A33-5924-EA45-9D95-6142F0C4B307'] },
+      // The 128-bit service entry of an advertisement is sixteen bytes. A unit of this maker is one whose
+      // sixteen bytes are f5 36 1a 33 59 24 ea 45 9d 95 61 42 f0 c4 b3 07, or 33 1a 36 f5 24 59 45 ea and the
+      // same last eight. The library names an entry by those bytes in reverse order.
+      { id: 'by-service', serviceUuids: ['07b3c4f04261959d45ea2459331a36f5'] },
+      { id: 'by-service-2', serviceUuids: ['07B3C4F0-4261-959D-EA45-5924F5361A33'] },
+      // the stream service's identifier as it is written out is neither of the two
+      { id: 'service-as-written', serviceUuids: ['331a36f5245945ea9d956142f0c4b307'] },
+      { id: 'service-as-written-2', serviceUuids: ['f5361a335924ea459d956142f0c4b307'] },
       { id: 'other-service', serviceUuids: ['180f'] },
     ],
   });
@@ -648,6 +714,63 @@ test('ble manager: a worker that stops answering is killed, and the plugin carri
   }
 });
 
+test('ble manager: a write that never finishes closes that unit only, while another unit is connected', async () => {
+  const fake = await startBleFake({ units: [TX, RX] });
+  const manager = managerFor(fake, { callTimeoutMs: 300, pingEveryMs: 60000 });
+  const heard = new Set();
+  manager.on('adv', (a) => heard.add(a.peripheral));
+  try {
+    await manager.startScan();
+    await until(() => heard.has('radio-1') && heard.has('radio-2'), 'both units');
+    const a = await manager.connect('radio-1');
+    const b = await manager.connect('radio-2');
+    let aClosed = 0, bClosed = 0, down = 0;
+    a.on('close', () => aClosed++);
+    b.on('close', () => bClosed++);
+    manager.on('down', () => down++);
+    // library calls stop finishing; one write is asked of the first unit only
+    fake.send({ cmd: 'silence' });
+    await until(() => fake.log.some((e) => e.what === 'did' && e.cmd === 'silence'), 'the library to go quiet');
+    a.write(Buffer.from([0xc0, 0x00, 0xc1]));
+    await until(() => aClosed === 1, 'the first unit to close', 3000);
+    assert.equal(a.destroyed, true);
+    // the worker still answers, and the other unit is untouched
+    assert.equal((await manager.call('ping')).ok, true);
+    assert.deepEqual([bClosed, b.destroyed, down, manager.running, manager.starts], [0, false, 0, true, 1]);
+    assert.deepEqual([...manager.streams.keys()], ['radio-2']);
+    // with no other unit connected, the same thing is given up on by replacing the worker
+    b.write(Buffer.from([0xc0, 0x00, 0xc1]));
+    await until(() => down === 1, 'the worker to be replaced', 3000);
+    assert.equal(bClosed, 1);
+  } finally {
+    await manager.shutdown();
+    await fake.close();
+  }
+});
+
+test('ble: after the worker is replaced, a unit is connected to once the new worker has heard it', async () => {
+  const fake = await startBleFake({ units: [{ ...TX, advEveryMs: 300 }] });
+  const manager = managerFor(fake, { quickDeathMs: 0 });
+  const units = new BluetoothUnits({ manager, store: new PairingStore(''), findMs: 4000 });
+  try {
+    await until(async () => (await units.seen()).length === 1, 'the unit');
+    const down = new Promise((r) => manager.once('down', r));
+    fake.send({ cmd: 'exit', code: 1 });
+    await down;
+    // heard a moment ago, but not by the worker that will make the connection
+    assert.deepEqual((await units.seen()).map((u) => u.serial), [TX_SERIAL], 'still listed');
+    const stream = await units.openStream(TX_SERIAL, modelById('bflt1'));
+    assert.equal(stream.destroyed, false);
+    assert.equal(fake.workers, 2);
+    assert.equal(fake.log.filter((e) => e.what === 'connect').length, 1);
+    stream.destroy();
+  } finally {
+    await units.rest();
+    await manager.shutdown();
+    await fake.close();
+  }
+});
+
 test('ble manager: a worker the system kills as it starts is left alone for a while, with a plain reason', async () => {
   const fake = await startBleFake({ units: [TX] });
   const manager = managerFor(fake, { retryMs: 400 });
@@ -877,6 +1000,22 @@ test('ble: without a plugin folder the pairing lasts for the run, with a warning
     await b.adapter.open();
     assert.equal(framesTo(side.fake, 'radio-1', from).includes('6/0'), false);
     await b.adapter.close();
+  } finally {
+    await side.stop();
+  }
+});
+
+test('ble: a pairing that could not be written to the plugin folder opens with the same warning', async () => {
+  const blocked = join(tempDir(), 'plain-file');
+  writeFileSync(blocked, 'x');
+  const side = await bluetoothSide({ units: [TX] }, { dir: blocked });
+  try {
+    const a = adapterFor(`bt:${TX_SERIAL}`, 'bflt1');
+    await a.adapter.open();
+    assert.deepEqual(a.warnings.map((w) => w.id), ['bluetooth-pairing-not-kept']);
+    assert.match(a.warnings[0].message, /could not be kept .* approved on the unit again/);
+    assert.equal(side.store.has(TX_SERIAL), true, 'kept for this run');
+    await a.adapter.close();
   } finally {
     await side.stop();
   }

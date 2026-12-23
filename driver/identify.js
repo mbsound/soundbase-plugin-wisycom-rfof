@@ -9,7 +9,7 @@ import { GROUP, SYSTEM } from './wire/netv21.js';
 
 export function parseId(payload) {
   if (!payload || payload.length < 10) return null;
-  const name = payload.subarray(0, 7).toString('latin1').replace(/[\0\s]+$/, '');
+  const name = payload.subarray(0, 7).toString('latin1').replace(/[\0 ]+$/, ''); // zero bytes and spaces at the end are padding
   return {
     name,
     option: payload[7],
@@ -39,17 +39,21 @@ export async function identify(link, { dst = 0, timeoutMs = 800, protocols = ['n
 }
 
 /**
- * A version reply. Two layouts:
+ * A version reply. Three layouts:
  *   [rc, minor, major, ...]              the patch number is always 0 (any bytes after the third are not part of it)
  *   [rc, patch, minor, major, flags]     only for a model that uses it (opts.fiveByte), and only when the reply
  *                                        is exactly five bytes
+ *   [rc, minor, major, patch, ...]       only for a model that uses it (opts.patchLast), and only when the reply
+ *                                        is longer than four bytes
+ * A reply of another length from such a model is read in the first layout.
  * rc 255 marks a release. Returns { major, minor, patch, rc, text } or null.
  */
-export function decodeVersion(p, start = 0, { fiveByte = false } = {}) {
+export function decodeVersion(p, start = 0, { fiveByte = false, patchLast = false } = {}) {
   if (!p || p.length - start < 3) return null;
   const rc = p[start];
   const five = fiveByte && p.length - start === 5;
-  const patch = five ? p[start + 1] : 0;
+  const last = !five && patchLast && p.length - start > 4;
+  const patch = five ? p[start + 1] : last ? p[start + 3] : 0;
   const minor = five ? p[start + 2] : p[start + 1];
   const major = five ? p[start + 3] : p[start + 2];
   return { major, minor, patch, rc, text: `${major}.${minor}.${patch}${rc !== 0xff ? `-rc${rc}` : ''}` };

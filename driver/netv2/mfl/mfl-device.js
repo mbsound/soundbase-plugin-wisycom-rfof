@@ -26,10 +26,10 @@
 import {
   CMD, LINK, SLOTS, NAME_SIZE, FAN_MODULE_ADDRESS, POWER_MODULE_ADDRESS, HIGH_OPTICAL_POWER_ALARM,
   GAIN_RESOLUTION, GAIN_STEP, EXT_FILTER_ATT, VARIANTS, FILTER, FILTERS, EVENT, MODE_ANT,
-  GAIN_MODE_MANUAL, FAN_NAMES, POWER_SUPPLIES, POWER_CURRENTS,
+  GAIN_MODE_MANUAL, FIXED_MODE_GAIN, FAN_NAMES, POWER_SUPPLIES, POWER_CURRENTS,
   POWER_USER_PARAMS, POWER_OUTPUTS, cardAddress, bandPassAddress, bandPassModelType, parseErrors, errorLines, gateText, parseName, encodeName, parseConfig, parseMainStatus,
   parseCardStatus, parseStatusExt, parseTemperatures, parseVoltages, parseGainRange, parseBpfInfo, parseBandPass,
-  parseFixedFilter, parseEvents, parseFanStatus, parsePowerStatus, parsePowerConfig, validRange, versionAtLeast,
+  parseFixedFilter, parseTunBandwidth, parseEvents, parseFanStatus, parsePowerStatus, parsePowerConfig, versionAtLeast,
 } from './protocol.js';
 import { decodeVersion, parseId } from '../../identify.js';
 
@@ -41,11 +41,14 @@ export const MODELS = [
     id: 'mfl', name: 'MFL', displayName: 'Wisycom MFL', family: 'mfl', ids: ['MFL'], driver: 'mfl',
     // five channels: an overview of the four card slots, then one per slot
     variant: 'mfl', modelId: 3000, channels: SLOTS + 1, status: 'mfl',
+    // what the driver reports per channel: a name and meters (a card has no frequency of its own)
+    capabilities: { name: true, meters: true },
     traits: { isRackDevice: true, channelCount: SLOTS + 1 },
   },
   {
     id: 'mflc', name: 'MFLC', displayName: 'Wisycom MFLC', family: 'mfl', ids: ['MFLC'], driver: 'mfl',
     variant: 'mflc', modelId: 3002, channels: SLOTS + 1, status: 'mfl',
+    capabilities: { name: true, meters: true },
     traits: { isRackDevice: true, channelCount: SLOTS + 1 },
   },
 ];
@@ -55,7 +58,23 @@ export const FAMILY_NAME = 'MFL fiber links';
 const bad = (msg) => Object.assign(new Error(msg), { status: 400 });
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const snap = (v, step) => Math.round(v / step) * step;
-const toBool = (v) => v === true || v === 1 || v === 'true' || v === 'on' || v === '1';
+/** A value given for a switch: on or off, or a refusal when it is neither. */
+const toBool = (v, what) => {
+  if (v === true || v === 1 || v === 'true' || v === 'on' || v === '1') return true;
+  if (v === false || v === 0 || v === 'false' || v === 'off' || v === '0') return false;
+  throw bad(`${what} must be on or off`);
+};
+/** A value given for a number: a number, or text that is one. Nothing, an empty text or a switch value is refused. */
+const toNumber = (v, what) => {
+  const n = typeof v === 'number' ? v : (typeof v === 'string' && v.trim() !== '' ? Number(v) : NaN);
+  if (!Number.isFinite(n)) throw bad(`${what} must be a number`);
+  return n;
+};
+/** A value given for a name: text. */
+const toText = (v, what) => {
+  if (typeof v !== 'string') throw bad(`${what} must be text`);
+  return v;
+};
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
 // A PAW amplifier on a receiver card: 100 mW out at a card gain of 0 dB, and 10 to 200 mW over -10 to +3 dB.
@@ -88,6 +107,20 @@ export function cardMeters(s) {
 
 const ALARM_KEYS = ['failsafeAlarm', 'boosterAlarm', 'opticalPowerLost', 'opticalPowerLow', 'opticalPowerHigh',
   'gainOutOfNominal', 'gainOutOfReal', 'laserCurrentAlarm'];
+/**
+ * Every setting a card's channel can carry, with nothing in it. A channel's settings are merged into what was
+ * reported before, so each report of a slot starts from this: what the card now in the slot does not have
+ * (or an empty slot has not at all) is cleared rather than left over from the card that was there.
+ */
+const NO_CARD = Object.freeze({
+  on: null, mode: null, gain: null, gainMode: null, booster: null, boosterAvailable: false, temperature: null,
+  wavelength: null, gainRange: null, errors: null, hasErrors: false, alarmRed: null, failsafe: null,
+  optPwrCorr: null, pawPower: null, pawText: null, pawShown: false,
+  filter: null, extFilterAtt: null, bandPassFreq: null, band: null, bandShown: false,
+  ...Object.fromEntries(ALARM_KEYS.map((k) => [k, null])),
+  boosterVoltage: null, boosterCurrent: null, laserCurrent: null,
+});
+
 const ALARM_LABELS = {
   failsafeAlarm: 'Failsafe alarm', boosterAlarm: 'Booster alarm', opticalPowerLost: 'Optical power lost',
   opticalPowerLow: 'Optical power low', opticalPowerHigh: 'Optical power high', gainOutOfNominal: 'Gain outside nominal range',
@@ -101,9 +134,11 @@ export class MflDevice {
    * @param {object} o.model   one of MODELS
    * @param {(key: string, value: any) => void} o.report
    * @param {number} [o.saveDelayMs]  quiet time after a write before the unit is told to save
+   * @param {string} [o.password]  the unit's password, when one is set on it
    */
-  constructor({ link, model, report, saveDelayMs = SAVE_DELAY_MS }) {
+  constructor({ link, model, report, saveDelayMs = SAVE_DELAY_MS, password = '' }) {
     this.link = link;
+    this.password = typeof password === 'string' ? password : '';
     this.model = model;
     this.report = report;
     this.variant = model.variant ?? (model.id === 'mflc' ? 'mflc' : 'mfl');
@@ -138,13 +173,30 @@ export class MflDevice {
     return this.#cmd(cardAddress(slot), CMD.LINK, payload);
   }
 
-  /** Opens the session (NETv2 Open with an empty password) and reads the firmware version. */
+  /**
+   * Opens the session (NETv2 Open, carrying the unit's password when one is set) and reads the firmware
+   * version. A unit that refuses the Open, or whose firmware version cannot be read, is not driven.
+   */
   async open() {
-    await this.#try(() => this.#cmd(0, CMD.OPEN, null, { tries: 1, timeoutMs: 800 }));
+    const word = this.password ? Buffer.from(this.password, 'latin1') : null;
+    try {
+      await this.#cmd(0, CMD.OPEN, word, { tries: 1, timeoutMs: 800 });
+    } catch (err) {
+      // the unit answered, and said no
+      if (err.code !== undefined) {
+        this.link.off?.('event', this.onEvent);
+        throw new Error(`the ${this.model.name} refused to open a session${word ? ' (check the Unit password device setting)' : ''}: ${err.message}`);
+      }
+    }
     this.version = await this.#try(async () => decodeVersion(await this.#cmd(0, CMD.APP_VERSION, null, { tries: 1 })));
+    // what the unit is asked, and how its replies are laid out, follow its firmware: without it nothing is read
+    if (!this.version) {
+      this.link.off?.('event', this.onEvent);
+      throw new Error(`the ${this.model.name} did not report its firmware version`);
+    }
     // a unit with older firmware than this is not driven
     const min = this.v.minFirmware;
-    if (this.version && !versionAtLeast(this.version, min)) {
+    if (!versionAtLeast(this.version, min)) {
       this.link.off?.('event', this.onEvent);
       throw new Error(`firmware ${this.version.text} is not supported: the ${this.model.name} needs ${gateText(min)} or later`);
     }
@@ -193,6 +245,9 @@ export class MflDevice {
       const c = this.cards[s.slot];
       if (c.type !== s.type || c.present !== s.present) {
         this.cards[s.slot] = { slot: s.slot, present: s.present, type: s.type, bandPass: s.bandPass };
+        // what was held for the card that was in the slot goes with it
+        delete this.errors.cards[s.slot];
+        delete this.lastAlarms[s.slot];
       } else {
         if (c.bandPass !== s.bandPass) c.bpfType = undefined;
         c.bandPass = s.bandPass;
@@ -228,9 +283,9 @@ export class MflDevice {
    */
   #filterOptions(c) {
     const int = (i) => {
-      const r = this.config?.intFilters?.[i];
-      // a filter with a known pass band is named by it
-      return r && validRange(r.min, r.max) ? `${r.min} - ${r.max} MHz` : `Internal ${i + 1}`;
+      // an internal filter is named by its pass band: the one the chassis reports, else the model's usual one
+      const r = this.config?.intFilters?.[i] ?? this.v.intFilters[i];
+      return `${r.min} - ${r.max} MHz`;
     };
     const out = [{ code: FILTER.INT_1, label: int(0) }, { code: FILTER.INT_2, label: int(1) }];
     if (c.bandPass && c.bpf?.tunable) out.push({ code: FILTER.BAND_PASS, label: FILTERS[FILTER.BAND_PASS] });
@@ -247,10 +302,12 @@ export class MflDevice {
 
   /**
    * The pass band of the tunable filter as tuned: from half its bandwidth below the tuned frequency, one
-   * bandwidth wide. Null when the board gives no bandwidth or nothing is tuned.
+   * bandwidth wide. A board with a tunable filter only states its bandwidth with its other data; one that
+   * also has fixed filters is asked for the bandwidth at the tuned frequency. Null when no bandwidth is
+   * known or nothing is tuned.
    */
   #tunedBand(c, w = c.values ?? {}) {
-    const f = w.bandPassFreq, bw = c.bpf?.bandwidth;
+    const f = w.bandPassFreq, bw = c.bpfType === 0 ? c.bpf?.bandwidth : c.bpfType === 1 ? w.tunBandwidth : null;
     if (typeof f !== 'number' || typeof bw !== 'number' || !(bw > 0)) return null;
     const low = f - Math.trunc(bw / 2);
     return `${low}-${low + bw} MHz`;
@@ -263,6 +320,15 @@ export class MflDevice {
   #pawPower(gain) {
     if (typeof gain !== 'number' || gain < PAW_GAIN_MIN || gain > PAW_GAIN_MAX) return null;
     return Math.round(PAW_MW_AT_0_DB * 10 ** (gain / 10));
+  }
+
+  /**
+   * The gain a card works at: its gain setting in Manual gain mode, the gain the mode stands for in a fixed
+   * gain mode. Null when the gain mode is not known.
+   */
+  #gainShown(w) {
+    if (w.gainMode === GAIN_MODE_MANUAL) return w.gain ?? null;
+    return FIXED_MODE_GAIN[w.gainMode] ?? null;
   }
 
   #filterLabel(c, code) {
@@ -287,6 +353,8 @@ export class MflDevice {
     c.wavelength = await this.#try(async () => { const p = await this.#link(c.slot, LINK.MAIN_WAVELENGTH); return p.length >= 3 ? p.readUInt16BE(1) : null; }) ?? c.wavelength ?? null;
     if (c.type === 'RX') {
       w.optPwrCorr = await this.#try(async () => { const v = val(await this.#link(c.slot, LINK.OPT_PWR_CORR)); return v === null ? null : v !== 0; });
+      // a receiver card is not asked for its failsafe setting: it is known once it has been set from here
+      w.failsafe = c.failsafeSet ?? null;
     } else {
       w.failsafe = await this.#try(async () => { const v = val(await this.#link(c.slot, LINK.FAILSAFE)); return v === null ? null : v !== 0; });
       w.filter = await this.#try(async () => val(await this.#link(c.slot, LINK.FILTER)));
@@ -313,6 +381,10 @@ export class MflDevice {
         const bp = await this.#try(async () => parseBandPass(await this.#link(c.slot, LINK.BAND_PASS_FREQ)));
         w.bandPassFreq = bp?.freqMHz ?? null;
         w.bandPassAtt = bp?.attenuation ?? null;
+        // a board that also has fixed filters says how wide its tunable filter is where it is tuned
+        w.tunBandwidth = c.bpfType === 1 && w.filter === FILTER.BAND_PASS
+          ? await this.#try(async () => parseTunBandwidth(await this.#link(c.slot, LINK.TUN_FILTER_BANDWIDTH)))
+          : null;
       }
     }
     c.values = w;
@@ -343,36 +415,38 @@ export class MflDevice {
   }
 
   #cardSettings(c, temps) {
-    if (!c.present) return { cardType: 'Empty', pawShown: false, bandShown: false };
+    if (!c.present) return { ...NO_CARD, cardType: 'Empty' };
     const w = c.values ?? {};
     const boosterAvailable = this.#boosterAvailable(c, w);
     const held = this.errors.cards[c.slot] ?? [];
+    const lines = errorLines(held, this.variant);
     const s = {
+      ...NO_CARD,
       cardType: c.type,
       on: w.on ?? null,
       mode: w.mode === null || w.mode === undefined ? null : (this.allModes[w.mode] ?? String(w.mode)),
-      gain: w.gain ?? null,
+      gain: this.#gainShown(w),
       gainMode: w.gainMode === null || w.gainMode === undefined ? null : (this.v.gainModes[w.gainMode] ?? String(w.gainMode)),
       booster: w.booster ?? null,
       boosterAvailable,
       temperature: temps?.slots?.[c.slot] ?? null,
       wavelength: c.wavelength ?? null,
       gainRange: c.gainRange ? `${c.gainRange.nominalMin} to ${c.gainRange.nominalMax} dB` : null,
-      errors: errorLines(held).join(' ') || null,
-      hasErrors: errorLines(held).length > 0,
+      errors: lines.join(' ') || null,
+      hasErrors: lines.length > 0,
       alarmRed: this.#alarmRed(c),
+      failsafe: w.failsafe ?? null,
     };
     if (c.type === 'RX') {
       s.optPwrCorr = w.optPwrCorr ?? null;
-      // while a receiver card feeds DC to an amplifier, what a PAW amplifier puts out at this gain
-      const paw = boosterAvailable && w.booster === true && w.mode !== MODE_ANT ? this.#pawPower(w.gain) : null;
+      // while a receiver card feeds DC to an amplifier, what a PAW amplifier puts out at the gain set on the
+      // card (Manual gain mode: in a fixed gain mode no gain is set, so no figure is given)
+      const paw = boosterAvailable && w.booster === true && w.mode !== MODE_ANT && w.gainMode === GAIN_MODE_MANUAL
+        ? this.#pawPower(w.gain) : null;
       s.pawPower = paw;
       s.pawText = paw === null ? null : `${paw} mW`;
       s.pawShown = paw !== null;
-      s.bandShown = false;
     } else {
-      s.pawShown = false;
-      s.failsafe = w.failsafe ?? null;
       // outside ANT mode the card has no choice of filter: it is on internal filter 1
       s.filter = this.#filterLabel(c, w.mode === undefined || w.mode === null || w.mode === MODE_ANT ? w.filter : FILTER.INT_1);
       s.extFilterAtt = w.extFilterAtt ?? null;
@@ -411,11 +485,9 @@ export class MflDevice {
       if (u.fanConnected === true && u.status?.fanModuleDataValid) {
         u.fan = await this.#try(async () => parseFanStatus(await this.#cmd(FAN_MODULE_ADDRESS, CMD.STATUS)));
       }
-      if (u.status?.powerModuleDataValid) {
-        // its readings are asked for, and shown, only while the module is supported and enabled
-        if (this.hasPowerModule && u.powerModuleEnabled === true) {
-          u.power = await this.#try(async () => parsePowerStatus(await this.#cmd(POWER_MODULE_ADDRESS, CMD.STATUS)));
-        }
+      // the power module is asked, and what it says shown, only while it is supported, enabled and in touch
+      if (this.#powerModuleInUse(u)) {
+        u.power = await this.#try(async () => parsePowerStatus(await this.#cmd(POWER_MODULE_ADDRESS, CMD.STATUS)));
         if (!this.powerConfig) this.powerConfig = await this.#try(async () => parsePowerConfig(await this.#cmd(POWER_MODULE_ADDRESS, CMD.CONFIG)));
         u.powerUser = await this.#readPowerUser();
       }
@@ -423,14 +495,21 @@ export class MflDevice {
     return u;
   }
 
+  /** Whether the MFLC's power module is supported by the firmware, enabled, and in touch with the chassis. */
+  #powerModuleInUse(u, status = u.status) {
+    return this.hasPowerModule && u.powerModuleEnabled === true && status?.powerModuleDataValid === true;
+  }
+
   #unitState(name, u) {
     const out = {};
     out.temperature = u.temps?.main ?? null;
     for (const [k] of this.v.voltages) out[`voltage_${k}`] = u.voltages?.[k] ?? null;
+    // an MFL with no external DC supply (a reading that is not above zero) has no external DC voltage to show
+    if (this.variant === 'mfl' && !(out.voltage_extDc > 0)) out.voltage_extDc = null;
     out.remoteLock = u.lock ?? null;
     out.autoStatus = u.autostatus ? (u.autostatus.enabled ? `On, every ${u.autostatus.period} ms` : 'Off') : null;
     out.highOpticalPowerAlarm = u.highOptAlarm ?? null;
-    out.errors = errorLines(this.errors.chassis).join(' ') || null;
+    out.errors = errorLines(this.errors.chassis, this.variant).join(' ') || null;
     for (let i = 0; i < SLOTS; i++) {
       const c = this.cards[i];
       out[`slot${i + 1}`] = c.present ? c.type : 'Empty';
@@ -439,8 +518,9 @@ export class MflDevice {
     for (const [k] of this.#statusFlags()) out[`status_${k}`] = st[k] ?? null;
     if (this.variant === 'mflc') {
       out.fanModuleConnected = u.fanConnected ?? null;
-      out.fanTempIn = u.fan?.tempIn ?? u.temps?.fanIn ?? null;
-      out.fanTempOut = u.fan?.tempOut ?? u.temps?.fanOut ?? null;
+      // the fan module's temperatures are its own readings: none while it is not fitted or not in touch
+      out.fanTempIn = u.fan?.tempIn ?? null;
+      out.fanTempOut = u.fan?.tempOut ?? null;
       FAN_NAMES.forEach((_, i) => {
         const f = u.fan?.fans[i]; // a six-fan module has no front panel fan
         out[`fan${i + 1}`] = f ? `${f.state}, ${f.duty} %` : null;
@@ -450,8 +530,9 @@ export class MflDevice {
       }
       out.powerModuleEnabled = u.powerModuleEnabled ?? null;
       out.powerSupplyShared = u.supplyShared ?? null;
-      // the power module's readings are shown only when it is supported, enabled and in touch
-      const power = this.hasPowerModule && u.powerModuleEnabled === true && u.status?.powerModuleDataValid ? u.power : null;
+      // the power module's readings and settings are shown only when it is supported, enabled and in touch
+      const inUse = this.#powerModuleInUse(u);
+      const power = inUse ? u.power : null;
       out.powerTemperature = power?.temperature ?? null;
       out.powerCharging = power?.charging ?? null;
       out.powerFanOn = power?.fanOn ?? null;
@@ -463,8 +544,8 @@ export class MflDevice {
         // the lead-acid battery's current is shown without a sign (whether it charges is `powerCharging`)
         out[`current_${k}`] = a === undefined ? null : (k === 'lead' ? Math.abs(a) : a);
       }
-      for (const k of ['ext', 'lead', 'lithium1', 'lithium2', 'v48']) out[`fitted_${k}`] = this.powerConfig?.[k] ?? null;
-      const pu = u.powerUser ?? {};
+      for (const k of ['ext', 'lead', 'lithium1', 'lithium2', 'v48']) out[`fitted_${k}`] = inUse ? this.powerConfig?.[k] ?? null : null;
+      const pu = inUse ? u.powerUser ?? {} : {};
       out.extOutSel = pu.extOutSel === null || pu.extOutSel === undefined ? null : (POWER_OUTPUTS[pu.extOutSel] ?? String(pu.extOutSel));
       out.leadOutSel = pu.leadOutSel === null || pu.leadOutSel === undefined ? null : (POWER_OUTPUTS[pu.leadOutSel] ?? String(pu.leadOutSel));
       out.shareLithium = pu.shareLithium === null || pu.shareLithium === undefined ? null : pu.shareLithium !== 0;
@@ -606,7 +687,7 @@ export class MflDevice {
   #readChassisErrors() {
     return this.#throttled(this.chassisHold, 'errors', async () => {
       this.errors.chassis = parseErrors(await this.#cmd(0, CMD.ERRORS, null, { tries: 1 }));
-      const text = errorLines(this.errors.chassis).join(' ') || null;
+      const text = errorLines(this.errors.chassis, this.variant).join(' ') || null;
       if (this.unit.errors !== text) {
         this.unit.errors = text;
         this.report(UNIT_KEY, { errors: text });
@@ -634,7 +715,7 @@ export class MflDevice {
       }
       if (this.variant === 'mflc') {
         u.supplyShared = await this.#try(async () => { const p = await this.#cmd(0, CMD.POWER_SUPPLY, [0x02]); return p.length >= 2 ? p[1] !== 0 : null; });
-        if (this.mainStatus?.powerModuleDataValid) u.powerUser = await this.#readPowerUser();
+        if (this.#powerModuleInUse(u, this.mainStatus)) u.powerUser = await this.#readPowerUser();
       }
       const state = this.#unitState(name, u);
       const diff = Object.fromEntries(Object.entries(state).filter(([k, v]) => !same(this.unit[k], v)));
@@ -699,7 +780,7 @@ export class MflDevice {
       }
     });
     out.push(
-      ch('failsafe', 'Failsafe', 'channel', bool, 'readWrite', onTx),
+      ch('failsafe', 'Failsafe', 'channel', bool, 'readWrite', onCard),
       ch('booster', 'Booster', 'channel', bool, 'readWrite', { visibleWhen: { property: 'boosterAvailable', in: [true] } }),
       ch('optPwrCorr', 'Optical power correction', 'channel', bool, 'readWrite', onRx),
     );
@@ -713,7 +794,8 @@ export class MflDevice {
       }
     }
     const bpfCards = this.cards.filter((c) => c.present && c.type === 'TX' && c.bandPass && c.bpf?.tunable);
-    const bpDesc = (b) => num('MHz', { min: b?.minFreq ?? 0, max: b?.maxFreq ?? 2000, step: 1 });
+    // the tuning range is the board's own: with no tunable filter read there is none to state
+    const bpDesc = (b) => num('MHz', { ...(b ? { min: b.minFreq, max: b.maxFreq } : {}), step: 1 });
     out.push(ch('bandPassFreq', 'Tunable filter centre frequency', 'channel', bpDesc(bpfCards[0]?.bpf), 'readWrite',
       { visibleWhen: { property: 'filter', in: [FILTERS[FILTER.BAND_PASS]] } }));
     for (const c of bpfCards.slice(1)) {
@@ -839,14 +921,20 @@ export class MflDevice {
     for (const c of this.presentCards) await this.#try(() => this.#cmd(cardAddress(c.slot), CMD.SAVE_PARAM));
   }
 
-  async #setLinkFlag(c, sub, value) {
-    await this.#write(() => this.#link(c.slot, sub, [toBool(value) ? 1 : 0]));
+  /** Writes a switch of a card; returns what the card answers the switch now is (null when it does not say). */
+  async #setLinkFlag(c, sub, value, what) {
+    const on = toBool(value, what);
+    let back = null;
+    await this.#write(async () => { back = await this.#link(c.slot, sub, [on ? 1 : 0]); });
+    return back && back.length >= 2 && back[0] === sub ? back[1] !== 0 : null;
   }
 
-  async #setEnum(c, sub, options, value) {
-    let i = options.indexOf(value);
-    if (i < 0 && Number.isInteger(Number(value))) i = clamp(Number(value), 0, options.length - 1);
-    if (i < 0) throw bad(`unknown value ${value}`);
+  /** Writes a choice of a card: one of the options by name, or by its number in the list. Anything else is refused. */
+  async #setEnum(c, sub, options, value, what) {
+    let i = typeof value === 'string' ? options.indexOf(value) : -1;
+    const n = typeof value === 'number' ? value : (typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : NaN);
+    if (i < 0 && Number.isInteger(n) && n >= 0 && n < options.length) i = n;
+    if (i < 0) throw bad(`${what} has no value ${JSON.stringify(value) ?? value}`);
     await this.#write(() => this.#link(c.slot, sub, [i]));
   }
 
@@ -863,14 +951,16 @@ export class MflDevice {
     if (desc.access === 'readOnly') throw bad(`${propertyId} is read-only`);
     switch (propertyId) {
       case 'deviceName': {
-        await this.#write(() => this.#cmd(0, CMD.NAME, encodeName(value)));
+        const name = encodeName(toText(value, 'the unit name'));
+        await this.#write(() => this.#cmd(0, CMD.NAME, name));
         this.#scheduleSave();
         const back = await this.#try(async () => parseName(await this.#cmd(0, CMD.NAME)));
         if (back !== null) this.report('deviceName', back);
         return;
       }
       case 'remoteLock': {
-        await this.#write(() => this.#cmd(0, CMD.LOCK, [toBool(value) ? 1 : 0]));
+        const on = toBool(value, 'the front panel lock');
+        await this.#write(() => this.#cmd(0, CMD.LOCK, [on ? 1 : 0]));
         this.#scheduleSave();
         const p = await this.#try(() => this.#cmd(0, CMD.LOCK));
         this.unit.remoteLock = p && p.length ? p[0] !== 0 : null;
@@ -878,7 +968,8 @@ export class MflDevice {
         return;
       }
       case 'highOpticalPowerAlarm': {
-        await this.#write(() => this.#cmd(0, CMD.ALARM, [0x00, HIGH_OPTICAL_POWER_ALARM, toBool(value) ? 1 : 0]));
+        const on = toBool(value, 'the optical power high alarm');
+        await this.#write(() => this.#cmd(0, CMD.ALARM, [0x00, HIGH_OPTICAL_POWER_ALARM, on ? 1 : 0]));
         this.#scheduleSave();
         const p = await this.#try(() => this.#cmd(0, CMD.ALARM, [0x00, HIGH_OPTICAL_POWER_ALARM]));
         this.unit.highOpticalPowerAlarm = p && p.length >= 3 ? p[2] !== 0 : null;
@@ -897,40 +988,48 @@ export class MflDevice {
     const inAnt = () => { if (w.mode !== MODE_ANT) throw bad(`${propertyId} can be changed in ANT mode only`); };
     switch (propertyId) {
       case 'channelName': {
-        await this.#write(() => this.#cmd(cardAddress(c.slot), CMD.NAME, encodeName(value)));
+        const name = encodeName(toText(value, 'the card name'));
+        await this.#write(() => this.#cmd(cardAddress(c.slot), CMD.NAME, name));
         this.#scheduleSave();
         const back = await this.#try(async () => parseName(await this.#cmd(cardAddress(c.slot), CMD.NAME)));
         if (c.values) c.values.name = back;
         this.report('channelName', { channels: { [c.slot + 1]: back } });
         return;
       }
-      case 'on': await this.#setLinkFlag(c, LINK.ON, value); break;
-      case 'failsafe': onlyOn('TX'); whileOn(); await this.#setLinkFlag(c, LINK.FAILSAFE, value); break;
+      case 'on': await this.#setLinkFlag(c, LINK.ON, value, 'on'); break;
+      case 'failsafe': {
+        // every card has the failsafe switch, a receiver as much as a transmitter
+        whileOn();
+        const now = await this.#setLinkFlag(c, LINK.FAILSAFE, value, 'failsafe');
+        // a receiver card is not asked for it afterwards: its answer to the write is what is known
+        if (c.type === 'RX') c.failsafeSet = now;
+        break;
+      }
       case 'booster': {
         whileOn();
         if (!this.#hasBooster(c)) throw bad(`${slotName} has no booster on this main board`);
         if (!this.#boosterAvailable(c)) {
           throw bad(c.type === 'TX' ? 'the booster can be switched in ANT mode only' : 'the booster can be switched in the IFB modes only');
         }
-        await this.#setLinkFlag(c, LINK.BOOSTER, value);
+        await this.#setLinkFlag(c, LINK.BOOSTER, value, 'booster');
         break;
       }
-      case 'optPwrCorr': onlyOn('RX'); whileOn(); await this.#setLinkFlag(c, LINK.OPT_PWR_CORR, value); break;
-      case 'mode': whileOn(); await this.#setEnum(c, LINK.MODE, this.modes, value); break;
-      case 'gainMode': whileOn(); inAnt(); await this.#setEnum(c, LINK.GAIN_MODE, this.v.gainModes, value); break;
+      case 'optPwrCorr': onlyOn('RX'); whileOn(); await this.#setLinkFlag(c, LINK.OPT_PWR_CORR, value, 'optical power correction'); break;
+      case 'mode': whileOn(); await this.#setEnum(c, LINK.MODE, this.modes, value, 'mode'); break;
+      case 'gainMode': whileOn(); inAnt(); await this.#setEnum(c, LINK.GAIN_MODE, this.v.gainModes, value, 'gain mode'); break;
       case 'filter': {
         onlyOn('TX'); whileOn(); inAnt();
         const options = this.#filterOptions(c);
-        const o = options.find((x) => x.label === value) ?? options.find((x) => String(x.code) === String(value));
-        if (!o) throw bad(`${slotName} has no filter ${value}`);
+        const o = options.find((x) => x.label === value)
+          ?? (typeof value === 'number' || (typeof value === 'string' && /^-?\d+$/.test(value)) ? options.find((x) => x.code === Number(value)) : undefined);
+        if (!o) throw bad(`${slotName} has no filter ${JSON.stringify(value) ?? value}`);
         await this.#write(() => this.#link(c.slot, LINK.FILTER, [o.code]));
         break;
       }
       case 'gain': {
         whileOn();
         if (w.gainMode !== GAIN_MODE_MANUAL) throw bad('the gain can be set in Manual gain mode only');
-        const n = Number(value);
-        if (!Number.isFinite(n)) throw bad('gain must be a number');
+        const n = toNumber(value, 'gain');
         // the gain is limited to the card's nominal range
         const r = c.gainRange;
         if (!r) throw bad(`the gain range of ${slotName} has not been read`);
@@ -940,8 +1039,7 @@ export class MflDevice {
       }
       case 'extFilterAtt': {
         onlyOn('TX'); whileOn();
-        const n = Number(value);
-        if (!Number.isFinite(n)) throw bad('attenuation must be a number');
+        const n = toNumber(value, 'attenuation');
         const a = clamp(snap(n, EXT_FILTER_ATT.step), EXT_FILTER_ATT.min, EXT_FILTER_ATT.max);
         await this.#write(() => this.#link(c.slot, LINK.EXT_FILTER_ATT, this.#i16(Math.round(a * GAIN_RESOLUTION))));
         break;
@@ -950,8 +1048,7 @@ export class MflDevice {
         onlyOn('TX'); whileOn();
         if (!c.bandPass || !c.bpf?.tunable) throw bad(`${slotName} has no usable band-pass filter`);
         if (w.filter !== FILTER.BAND_PASS) throw bad('select the band-pass filter to tune it');
-        const n = Number(value);
-        if (!Number.isFinite(n)) throw bad('frequency must be a number');
+        const n = toNumber(value, 'frequency');
         const f = Math.round(n);
         if (f < c.bpf.minFreq || f > c.bpf.maxFreq) throw bad(`the band-pass filter tunes from ${c.bpf.minFreq} to ${c.bpf.maxFreq} MHz`);
         await this.#write(() => this.#link(c.slot, LINK.BAND_PASS_FREQ, this.#i16(f)));

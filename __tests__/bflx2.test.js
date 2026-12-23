@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { MODELS, modelById, productId } from '../driver/models.js';
 import { Link } from '../driver/link.js';
 import { TableDevice } from '../driver/datalist/table-device.js';
-import { Bflx2Card, decodeBflxConfig, decodeBflxStatus } from '../driver/datalist/bflx2-card.js';
+import { Bflx2Card, decodeBflxConfig, decodeBflxStatus, OPTICAL_BAR_MIN, OPTICAL_BAR_MAX } from '../driver/datalist/bflx2-card.js';
 import { Bflx2Overview } from '../driver/datalist/bflx2-overview.js';
 import { deviceClassFor } from '../driver/families.js';
 import { layoutFor } from '../driver/layouts.js';
@@ -89,10 +89,11 @@ test('bflx2: the table keeps only what the unit is controlled by', () => {
     'BT.ENABLE', 'MISC.DPY_BRIGHTNESS', 'MISC.DPY_LOCK_TIMEOUT', 'MISC.DPY_LOW_TIMEOUT', 'MISC.DPY_OFF_TIMEOUT', 'MISC.LED_BRIGHTNESS', 'MISC.LED_STYLE',
     'MISC.SFP_ENABLE', 'MISC.SFP_USER_MODEL', 'MISC.SFP_USER_TYPE', 'MISC.SFP_USER_WAVELENGTH', 'MISC.VIN_USER_ALARM_EN', 'MISC.VIN_USER_THRESHOLD_LOW',
     'RX.IFB_AMPL_CUSTOM_GAIN', 'RX.IFB_AMPL_SEL', 'RX.IFB_GAIN', 'TR.BOOST_DC', 'TR.GAIN', 'TR.MODE', 'TR.NAME',
-    'TX.FILTER_IDX', 'TX.LINK_ENABLE', 'TX.LINK_PWR', 'TX.TUNE_FREQ',
+    'TX.AGC_ENABLE', 'TX.FILTER_IDX', 'TX.LINK_ENABLE', 'TX.LINK_PWR', 'TX.TUNE_FREQ',
   ]);
+  // the automatic gain control is a setting of units from firmware 1.4.0-rc2 on
   const agc = t.params.find((p) => p.k === 'TX.AGC_ENABLE');
-  assert.equal(agc.a, 'r');
+  assert.deepEqual([agc.a, agc.ver, agc.bool], ['rw', 'v1.4.0-rc2', true]);
 });
 
 test('bflx2: the configuration and status replies decode', () => {
@@ -107,6 +108,14 @@ test('bflx2: the configuration and status replies decode', () => {
   assert.equal(s.channels[0].float, -3.5);
   assert.equal(s.channels[1].byte, 1);
   assert.equal(s.channels[0].linkOn, true);
+  // the unit's own flags: errors pending is bit 2, events pending bit 1
+  assert.deepEqual(s.unit, { bootFailed: false, eventsPending: false, errorsPending: false, initDone: true });
+  assert.deepEqual(decodeBflxStatus(bflx2Status({ kind: 1, unitFlags: 4 | 2 })).unit, { bootFailed: false, eventsPending: true, errorsPending: true, initDone: false });
+  // a unit part of another layout is not read as flags; the channels after it still are
+  const other = bflx2Status({ kind: 1, rf: [1, 2], unitFlags: 4 });
+  other[0] = 9;
+  assert.equal(decodeBflxStatus(other).unit, null);
+  assert.equal(decodeBflxStatus(other).channels.length, 2);
 });
 
 test('bflx2: a transmitter lists TX settings only, and a receiver RX settings only', async () => {
@@ -115,7 +124,8 @@ test('bflx2: a transmitter lists TX settings only, and a receiver RX settings on
     for (const id of ['TX_FILTER_IDX', 'TX_LINK_PWR', 'TX_TUNE_FREQ', 'TX_LINK_ENABLE', 'DIAGNOSTIC_TX_TEMP', 'TR_MODE', 'band']) assert.ok(ids.includes(id), id);
     assert.ok(!ids.some((i) => /^(RX_|DIAGNOSTIC_RX)/.test(i)), 'no receive settings');
     assert.ok(ids.includes('TX_AGC_ENABLE'));
-    assert.equal(card.properties().find((p) => p.id === 'TX_AGC_ENABLE').access, 'readOnly');
+    assert.equal(card.properties().find((p) => p.id === 'TX_AGC_ENABLE').access, 'readWrite');
+    assert.equal(card.properties().find((p) => p.id === 'TX_TUNE_BAND').access, 'readOnly');
   });
   await withCard({ kind: 2 }, ({ card }) => {
     const ids = card.properties().map((p) => p.id);
@@ -221,9 +231,35 @@ test('bflx2: a write the mode does not allow is refused with a 400, one it allow
 test('bflx2: settings of the other kind and read-only settings cannot be written', async () => {
   await withCard({ kind: 1 }, async ({ card }) => {
     await refused(card.set({ propertyId: 'RX_IFB_GAIN', channelIndex: 1, value: 1 }), /not available/);
-    await refused(card.set({ propertyId: 'TX_AGC_ENABLE', channelIndex: 1, value: true }), /read-only|not available/);
+    await refused(card.set({ propertyId: 'TX_TUNE_BAND', channelIndex: 1, value: 20 }), /read-only/);
     await refused(card.set({ propertyId: 'LORA_MGR_ENABLE', value: true }), /not available/);
   });
+});
+
+test('bflx2: AGC is switched on a transmitting channel in ANT mode, written at the main address, and refused in IFB mode', async () => {
+  await withCard({ kind: 1, seed: { 'TR.MODE#0': 0, 'TR.MODE#1': 1 } }, async ({ card, unit, ch }) => {
+    await refused(card.set({ propertyId: 'TX_AGC_ENABLE', channelIndex: 1, value: true }), /ANT mode/);
+    assert.equal(unit.get('TX.AGC_ENABLE', 0), false, 'nothing was written');
+    unit.log.length = 0;
+    await card.set({ propertyId: 'TX_AGC_ENABLE', channelIndex: 2, value: true });
+    assert.equal(unit.get('TX.AGC_ENABLE', 1), true);
+    assert.equal(ch(2).TX_AGC_ENABLE, true);
+    const writes = unit.log.filter((r) => r.group === 0x40 && r.payload?.length > 4);
+    assert.deepEqual(writes.map((r) => [r.dst, r.payload.readUInt32LE(0), r.payload[4]]), [[0, (304 << 16) | 1, 1]]);
+  });
+  // a mode that cannot be read is not taken to be ANT
+  await withCard({ kind: 1, seed: { 'TR.MODE#0': 1 } }, async ({ card, unit }) => {
+    const mode = card.dev.byKey.get('TR.MODE');
+    card.dev.values.delete(`${mode.d}:${mode.id}#0`);
+    const read = card.dev.client.read.bind(card.dev.client);
+    card.dev.client.read = (p, ...rest) => (p.k === 'TR.MODE' ? Promise.reject(new Error('no answer')) : read(p, ...rest));
+    await refused(card.set({ propertyId: 'TX_AGC_ENABLE', channelIndex: 1, value: true }), /ANT mode/);
+    assert.equal(unit.get('TX.AGC_ENABLE', 0), false);
+  });
+  // a unit older than the firmware that has it does not list it
+  await withCard({ kind: 1 }, ({ card }) => {
+    assert.ok(!card.properties().some((p) => p.id === 'TX_AGC_ENABLE'));
+  }, { firmware: { major: 1, minor: 3, patch: 9, rc: 255 } });
 });
 
 test('bflx2: the filter and link power choices come from the configuration', async () => {
@@ -231,6 +267,105 @@ test('bflx2: the filter and link power choices come from the configuration', asy
     const ps = card.properties();
     assert.deepEqual(ps.find((p) => p.id === 'TX_FILTER_IDX').value.options, ['470 - 550 MHz', '550 - 630 MHz', 'TUNABLE']);
     assert.deepEqual(ps.find((p) => p.id === 'TX_LINK_PWR').value.options, ['2 mW', '4 mW']);
+  });
+});
+
+test('bflx2: each channel is offered, shown and written the choices of its own part of the configuration', async () => {
+  const second = {
+    filters: [{ flags: 3, min: 470, max: 550 }, { flags: 3, min: 630, max: 710 }, { flags: 7, min: 600, max: 700 }],
+    powersUw: [1000, 8000],
+  };
+  const seed = { 'TR.MODE#0': 1, 'TR.MODE#1': 1, 'TX.FILTER_IDX#0': 1, 'TX.FILTER_IDX#1': 1, 'TX.LINK_PWR#0': 1, 'TX.LINK_PWR#1': 1 };
+  await withCard({ kind: 1, seed, config: { perChannel: [undefined, second] } }, async ({ card, unit, ch }) => {
+    const of = (id, n) => card.properties().find((p) => p.id === id && p.channelIndex === n).value.options;
+    assert.deepEqual(of('TX_FILTER_IDX', 1), ['470 - 550 MHz', '550 - 630 MHz', 'TUNABLE']);
+    assert.deepEqual(of('TX_FILTER_IDX', 2), ['470 - 550 MHz', '630 - 710 MHz', 'TUNABLE']);
+    assert.deepEqual(of('TX_LINK_PWR', 1), ['2 mW', '4 mW']);
+    assert.deepEqual(of('TX_LINK_PWR', 2), ['1 mW', '8 mW']);
+    // what is shown is the channel's own reading of the same code
+    assert.deepEqual([ch(1).TX_FILTER_IDX, ch(2).TX_FILTER_IDX], ['550 - 630 MHz', '630 - 710 MHz']);
+    assert.deepEqual([ch(1).TX_LINK_PWR, ch(2).TX_LINK_PWR], ['4 mW', '8 mW']);
+    assert.deepEqual([ch(1).opt, ch(2).opt], ['4 mW', '8 mW']);
+    // a choice of the other channel is refused and nothing is written
+    await refused(card.set({ propertyId: 'TX_FILTER_IDX', channelIndex: 2, value: '550 - 630 MHz' }), /not a filter channel 2 offers/);
+    await refused(card.set({ propertyId: 'TX_FILTER_IDX', channelIndex: 1, value: '630 - 710 MHz' }), /not a filter channel 1 offers/);
+    await refused(card.set({ propertyId: 'TX_LINK_PWR', channelIndex: 2, value: '2 mW' }), /not a link power channel 2 offers/);
+    assert.deepEqual([unit.get('TX.FILTER_IDX', 0), unit.get('TX.FILTER_IDX', 1), unit.get('TX.LINK_PWR', 1)], [1, 1, 1]);
+    // its own choices are written as the position its own configuration gives them
+    await card.set({ propertyId: 'TX_FILTER_IDX', channelIndex: 2, value: 'TUNABLE' });
+    assert.equal(unit.get('TX.FILTER_IDX', 1), 2, 'the tunable filter of channel 2 is its third');
+    assert.equal(ch(2).TX_FILTER_IDX, 'TUNABLE');
+    await card.set({ propertyId: 'TX_FILTER_IDX', channelIndex: 1, value: 'TUNABLE' });
+    assert.equal(unit.get('TX.FILTER_IDX', 0), 3, 'the tunable filter of channel 1 is its fourth');
+    await card.set({ propertyId: 'TX_FILTER_IDX', channelIndex: 2, value: '630 - 710 MHz' });
+    assert.equal(unit.get('TX.FILTER_IDX', 1), 1);
+    assert.equal(ch(2).TX_FILTER_IDX, '630 - 710 MHz');
+    await card.set({ propertyId: 'TX_LINK_PWR', channelIndex: 2, value: '1 mW' });
+    assert.equal(unit.get('TX.LINK_PWR', 1), 0);
+    assert.deepEqual([ch(2).TX_LINK_PWR, ch(2).opt], ['1 mW', '1 mW']);
+    // a second tunable filter is shown as TUNABLE but is not one of the choices
+    await refused(card.set({ propertyId: 'TX_FILTER_IDX', channelIndex: 1, value: 4 }), /not a filter channel 1 offers/);
+    // a refresh keeps each channel's own reading
+    await card.refresh();
+    assert.deepEqual([ch(1).TX_FILTER_IDX, ch(2).TX_FILTER_IDX, ch(2).TX_LINK_PWR], ['TUNABLE', '630 - 710 MHz', '1 mW']);
+  });
+});
+
+test('bflx2: the three-card unit lists each channel\'s own choices on its own card', async () => {
+  const second = { filters: [{ flags: 3, min: 630, max: 710 }], powersUw: [1000, 8000] };
+  await withOverview({ kind: 1, seed: { 'TR.MODE#1': 1 }, config: { perChannel: [undefined, second] } }, async ({ dev, unit }) => {
+    const of = (id, n) => dev.properties().filter((p) => p.id === id && p.channelIndex === n).map((p) => p.value.options);
+    assert.deepEqual(of('TX_FILTER_IDX', 2), [['470 - 550 MHz', '550 - 630 MHz', 'TUNABLE']]);
+    assert.deepEqual(of('TX_FILTER_IDX', 3), [['630 - 710 MHz']]);
+    assert.deepEqual(of('TX_LINK_PWR', 3), [['1 mW', '8 mW']]);
+    assert.deepEqual(of('TX_FILTER_IDX', 1), [], 'none on the overview');
+    await dev.set({ propertyId: 'TX_FILTER_IDX', channelIndex: 3, value: '630 - 710 MHz' });
+    assert.equal(unit.get('TX.FILTER_IDX', 1), 0);
+  });
+  // a unit with one channel lists them for that channel only
+  await withOverview({ kind: 1, channels: 1 }, async ({ dev }) => {
+    assert.deepEqual(dev.properties().filter((p) => p.id === 'TX_FILTER_IDX').map((p) => p.channelIndex), [2]);
+  });
+});
+
+test('bflx2: what the unit works out from a setting is read again when that setting is written', async () => {
+  // the band of the tunable filter after the tuned frequency
+  await withCard({ kind: 1, seed: { 'TR.MODE#0': 1, 'TX.FILTER_IDX#0': 3, 'TX.TUNE_FREQ#0': 600, 'TX.TUNE_BAND#0': 40 } }, async ({ card, unit, ch }) => {
+    assert.equal(ch(1).band, '580-620 MHz');
+    unit.set('TX.TUNE_BAND', 20, 0); // what the unit makes of the new frequency
+    unit.log.length = 0;
+    await card.set({ propertyId: 'TX_TUNE_FREQ', channelIndex: 1, value: 650 });
+    assert.equal(ch(1).band, '640-660 MHz', 'the band shown uses the width read after the write');
+    assert.equal(ch(1).TX_TUNE_BAND, 20);
+    const reads = unit.log.filter((r) => r.group === 0x40 && r.payload?.length === 4).map((r) => [r.dst, r.payload.readUInt32LE(0) >>> 16]);
+    assert.ok(reads.some(([dst, id]) => dst === 1 && id === 303), 'the band width is read at the channel\'s address');
+  });
+  // a receiving channel's amplifier output, gain and custom gain after an amplifier setting
+  await withCard({ kind: 2, seed: { 'TR.MODE#0': 0, 'RX.IFB_AMPL_SEL#0': 1, 'RX.IFB_AMPL_GAIN#0': 20, 'RX.IFB_AMPL_POWER#0': 3 } }, async ({ card, unit, ch }) => {
+    assert.equal(ch(1).RX_IFB_AMPL_GAIN, 20);
+    for (const [id, value] of [['RX_IFB_AMPL_SEL', 'MPA4'], ['RX_IFB_GAIN', -2]]) {
+      unit.set('RX.IFB_AMPL_GAIN', unit.get('RX.IFB_AMPL_GAIN', 0) + 5, 0);
+      unit.set('RX.IFB_AMPL_POWER', unit.get('RX.IFB_AMPL_POWER', 0) + 1, 0);
+      unit.log.length = 0;
+      await card.set({ propertyId: id, channelIndex: 1, value });
+      assert.equal(ch(1).RX_IFB_AMPL_GAIN, unit.get('RX.IFB_AMPL_GAIN', 0), `${id}: the amplifier gain`);
+      assert.equal(ch(1).RX_IFB_AMPL_POWER, unit.get('RX.IFB_AMPL_POWER', 0), `${id}: the amplifier output`);
+      const read = new Set(unit.log.filter((r) => r.group === 0x40 && r.payload?.length === 4 && r.dst === 1).map((r) => r.payload.readUInt32LE(0) >>> 16));
+      for (const want of [401, 402, 403]) assert.ok(read.has(want), `${id}: ${want} is read again`);
+    }
+  });
+});
+
+test('bflx2: a unit that does not answer the configuration request is not opened; one that refuses it is, with no channel settings', async () => {
+  // no answer at all: the settings could not be listed, so the open fails and says why
+  const silent = { netv21: async () => { throw new Error('did not answer'); } };
+  const card = new Bflx2Card({ link: silent, model, report() {}, firmware: FW });
+  await assert.rejects(card.open(), /did not answer with its configuration/);
+  await card.close();
+  // a refusal is an answer: the unit opens as cards that say the channels are not known
+  await withCard({ kind: 1, configured: false }, async ({ ch, card: c }) => {
+    assert.equal(ch(1).state, 'Unknown');
+    assert.ok(!c.properties().some((p) => p.scope === 'channel' && p.id !== 'channelName'));
   });
 });
 
@@ -326,16 +461,39 @@ test('bflx2: three cards, the first an overview with a bar for each channel of a
   });
 });
 
-test('bflx2: a receiving unit shows optical power on its bars, ten times log10 of the mW', async () => {
-  await withOverview({ kind: 2 }, async ({ unit, state }) => {
+test('bflx2: a receiving unit shows optical power on its bars, ten times log10 of the mW, kept inside the bar', async () => {
+  await withOverview({ kind: 2 }, async ({ unit, dev, state }) => {
     const first = state[SETTINGS][1];
     assert.deepEqual([first.bars, first.kindText], ['all-rx', 'RX']);
     assert.deepEqual([state[SETTINGS][2].card, state[SETTINGS][2].bars], ['rx', 'rx']);
-    const want = (mw) => Math.round(10 * Math.log10(mw > 0 ? mw : 0.03) * 1000) / 1000;
-    assert.equal(state.meters[2].level, want(unit.state.mw[0]));
-    assert.equal(state.meters[3].level, want(unit.state.mw[1]));
-    assert.equal(state.meters[1].level1, want(unit.state.mw[0]));
+    // 0.8 mW is 10 x log10(0.8) = -0.969; a reading of zero is taken as 0.03 mW, which is the bottom of the bar
+    assert.deepEqual([unit.state.mw[0], unit.state.mw[1]], [0.8, 0]);
+    assert.equal(state.meters[2].level, -0.969);
+    assert.equal(state.meters[3].level, OPTICAL_BAR_MIN);
+    assert.equal(state.meters[1].level1, -0.969);
     assert.equal(state.channelName[1], 'Optical');
+    // readings outside the bar stop at its ends: 0.001 mW would be -30 and 50 mW 16.99
+    unit.state.mw = [0.001, 50];
+    await dev.pollStatus();
+    assert.deepEqual([state.meters[2].level, state.meters[3].level], [OPTICAL_BAR_MIN, OPTICAL_BAR_MAX]);
+    assert.deepEqual([state.meters[1].level1, state.meters[1].level2], [OPTICAL_BAR_MIN, OPTICAL_BAR_MAX]);
+    assert.deepEqual([OPTICAL_BAR_MIN, OPTICAL_BAR_MAX], [-15.2288, 10]);
+    // the bar is drawn on the same ends
+    const bar = layoutFor(model).channel.find((n) => n.type === 'meter' && n.label === 'Opt');
+    assert.deepEqual([bar.scale.min, bar.scale.max], [OPTICAL_BAR_MIN, OPTICAL_BAR_MAX]);
+  });
+});
+
+test('bflx2: the overview\'s error light is lit by an error held by a channel or by the unit itself', async () => {
+  await withOverview({ kind: 1 }, async ({ unit, dev, state }) => {
+    assert.equal(state[SETTINGS][1].anyErrors, false);
+    unit.state.unitFlags = 8 | 4; // errors pending on the unit, none on its channels
+    await dev.pollStatus();
+    assert.equal(state[SETTINGS][1].anyErrors, true);
+    assert.deepEqual([state[SETTINGS][2].err, state[SETTINGS][3].err], [false, false]);
+    unit.state.unitFlags = 8 | 2; // events pending is not an error
+    await dev.pollStatus();
+    assert.equal(state[SETTINGS][1].anyErrors, false);
   });
 });
 

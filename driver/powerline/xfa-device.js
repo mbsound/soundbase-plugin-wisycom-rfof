@@ -1,7 +1,8 @@
 // A powered antenna (BFA, LFA, ADFA) as its own SoundBase device. It has no
 // network port: it is reached through the unit whose input it is connected to,
 // over that unit's connection, and found there by its bus id (and, when the
-// device id carries one, its input).
+// device id carries one, its input). The antenna says itself which model it is:
+// one that does not, or that names another model, is not opened.
 //
 // Settings come from the antenna's parameter table (domain 0):
 //
@@ -23,13 +24,13 @@
 // While the host scans its inputs the antenna is not spoken to. The host's
 // device list is read on open and again only when the antenna is not where it
 // was; a one-entry check before a refresh or a change catches a renumbering.
+// An antenna that its host no longer lists, or that gives no status, is reported
+// as not connected until it answers again.
 
 import { identify, decodeVersion, parseId } from '../identify.js';
 import { loadTable, encodeValue, decodeValue, clampValue } from '../datalist/datalist.js';
 import { UNIT_KEY, SETTINGS_KEY } from '../datalist/table-device.js';
-// a splitter's four inputs, in wire order
-const SPL_INPUTS = ['1A', '1B', '2A', '2B'];
-import { PowerLineHost, PowerLineDataList, PL_CMD, busIdHex, hostProtocolFor } from './host.js';
+import { PowerLineHost, PowerLineDataList, PL_CMD, busIdHex, hostProtocolFor, hostInputName } from './host.js';
 
 const FILTER_TYPES = ['Tunable', 'NB', 'WB'];
 const GAIN_MODES = ['OFF', 'Bypass', 'Normal'];
@@ -94,6 +95,16 @@ export function cleanName(name) {
   return String(name ?? '').replace(/[^A-Za-z0-9_\- ]/g, '').slice(0, NAME_LENGTH);
 }
 
+const NAME_PATTERN = '^[A-Za-z0-9_ -]*$';
+
+/** Why a name cannot be written as it stands, or null when it can. */
+export function nameProblem(name) {
+  const s = String(name ?? '');
+  if (s.length > NAME_LENGTH) return `a name takes at most ${NAME_LENGTH} characters`;
+  if (!new RegExp(NAME_PATTERN).test(s)) return 'a name takes letters, digits, blanks, - and _ only';
+  return null;
+}
+
 /** The name as it is written: eight characters and a terminating zero, nine bytes. */
 export function encodeName(name) {
   const b = Buffer.alloc(NAME_LENGTH + 1, 0);
@@ -125,6 +136,8 @@ function atLeast(fw, [major, minor, rc]) {
 }
 
 const bad = (msg) => Object.assign(new Error(msg), { status: 400 });
+/** A value given as a number or as numeric text; NaN for anything else. */
+const numberOf = (value) => (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '') ? Number(value) : NaN);
 /** A switch read back as true / false or 1 / 0; null when unknown. */
 const onOff = (v) => (v === null || v === undefined ? null : v === true || Number(v) === 1);
 const rangeText = (r) => (r && r.min && r.max ? `${r.min}-${r.max} MHz` : null);
@@ -137,11 +150,13 @@ export class XfaDevice {
    * @param {(key: string, value: any) => void} o.report
    * @param {number} o.busId
    * @param {number} [o.input]  the host input (1-based) the antenna was found on, when known
+   * @param {string} [o.password]  the host unit's password, when it was changed
    */
-  constructor({ link, model, report, busId, input = undefined, statusEveryMs = STATUS_EVERY_MS }) {
+  constructor({ link, model, report, busId, input = undefined, password = '', statusEveryMs = STATUS_EVERY_MS }) {
     this.link = link;
     this.model = model;
     this.report = report;
+    this.password = password;
     this.busId = busId >>> 0;
     this.input = Number.isInteger(input) && input > 0 ? input : undefined;
     this.statusEveryMs = statusEveryMs;
@@ -155,6 +170,7 @@ export class XfaDevice {
     this.where = null; // { input, index, side }
     this.client = null;
     this.opened = false;
+    this.reachable = null; // what was last reported as the antenna's connection state
     this.ranges = { gain: null, tunable: null, filters: null };
     this.filterNames = FILTER_TYPES;
     this.values = {};
@@ -172,24 +188,32 @@ export class XfaDevice {
     if (!id) throw new Error('the unit this antenna is connected to does not answer');
     const protocol = hostProtocolFor(id.name);
     if (!protocol) throw new Error(`${id.name} does not carry antenna messages`);
-    this.host = new PowerLineHost(this.link, { protocol, name: id.name });
+    this.host = new PowerLineHost(this.link, { protocol, name: id.name, password: this.password });
+    this.hostName = id.name;
     if (!await this.host.prepare()) throw new Error(`${id.name} does not power antennas in its present configuration`);
     const scanning = await this.host.scanning({ fresh: true });
     if (scanning === null) throw new Error(`${id.name} did not report its scan state`);
     if (scanning) throw new Error(`${id.name} is scanning its inputs for antennas; try again when the scan has ended`);
     await this.#locate();
     await this.#openAntenna();
+    // the antenna says which model it is, with its hardware option and board revision: the settings of one model
+    // are not written to another
+    let said = null;
+    try { said = parseId(await this.host.send(this.where.input, this.where.index, PL_CMD.ID, null)); } catch {}
+    if (!said) throw new Error(`antenna ${busIdHex(this.busId)} did not say what it is`);
+    if (said.name !== this.model.name) throw new Error(`expected ${this.model.name}, the antenna identifies as ${said.name || 'nothing'}`);
+    this.hardware = said;
     try {
       const v = await this.host.send(this.where.input, this.where.index, PL_CMD.APP_VERSION, null, { tries: 1 });
       this.version = decodeVersion(v);
       this.firmware = this.version?.text ?? null;
     } catch {}
     try { this.serial = decodeSerial(await this.host.send(this.where.input, this.where.index, PL_CMD.SERIAL, null, { tries: 1 })); } catch {}
-    // the antenna's hardware option and board revision, and its filter board's revision
-    try { this.hardware = parseId(await this.host.send(this.where.input, this.where.index, PL_CMD.ID, null, { tries: 1 })); } catch {}
+    // its filter board's revision
     if (this.byKey.has('FilterId')) { try { this.filterBoard = parseId(await this.#raw('FilterId')); } catch {} }
     // a firmware version that was not read does not rule rotation out
     this.hasRotation = this.byKey.has('DisplayRotate') && (!this.version || atLeast(this.version, ROTATION_FROM));
+    // a splitter's input names (1A, 1B, 2A, 2B) carry the side already
     this.hostIsSpl = /^spl/i.test(id.name);
     await this.#readRanges();
     if (this.byKey.has('FilterTypeName') && atLeast(this.version, FILTER_NAMES_FROM)) {
@@ -207,7 +231,6 @@ export class XfaDevice {
   async #locate() {
     const d = await this.host.find(this.busId, this.input);
     if (!d) throw new Error(`antenna ${busIdHex(this.busId)} is not listed by its host; run the host's antenna scan`);
-    if (d.model !== this.model.id) throw new Error(`expected ${this.model.name}, host lists ${d.model ?? 'unknown antenna'}`);
     const moved = this.where && (this.where.input !== d.input || this.where.index !== d.index);
     if (moved && this.opened) await this.host.end(this.where.input, this.where.index);
     this.where = { input: d.input, index: d.index, side: d.side };
@@ -218,7 +241,7 @@ export class XfaDevice {
   /** Checks that the host still lists this antenna where it was (one entry asked); finds it again when not. */
   async #confirm() {
     const d = await this.host.info(this.where.input, this.where.index);
-    if (!d || d.busId !== this.busId || d.model !== this.model.id || d.input !== this.where.input || d.index !== this.where.index) await this.#locate();
+    if (!d || d.busId !== this.busId || d.input !== this.where.input || d.index !== this.where.index) await this.#locate();
   }
 
   /** True while the host scans its inputs. The antenna's place is checked again after a scan. */
@@ -288,7 +311,7 @@ export class XfaDevice {
       ({ id, label, group, scope: 'device', access, stateBinding: { key: UNIT_KEY, path: [id] }, value });
     const g = this.ranges.gain, t = this.ranges.filters?.tunable;
     const out = [
-      prop('Name', 'Name', 'general', { type: 'string', maxLength: NAME_LENGTH }),
+      prop('Name', 'Name', 'general', { type: 'string', maxLength: NAME_LENGTH, pattern: NAME_PATTERN }),
       prop('GainMode', 'Gain mode', 'gain', { type: 'enum', options: GAIN_MODES }),
       prop('Gain', 'Gain', 'gain', { type: 'number', unit: 'dB', step: 1, ...(g ? { min: g.min, max: g.max } : {}) }),
       prop('FilterType', 'Filter type', 'filter', { type: 'enum', options: this.filterNames }),
@@ -318,7 +341,7 @@ export class XfaDevice {
     );
     if (this.hasDcOut) out.push(prop('AlarmDcOut', 'DC out alarm', 'status', { type: 'boolean' }, 'readOnly'));
     out.push(
-      prop('HostInput', 'Host input', 'status', this.hostIsSpl ? { type: 'string' } : { type: 'number' }, 'readOnly'),
+      prop('HostInput', 'Host input', 'status', typeof hostInputName(this.hostName, 1) === 'string' ? { type: 'string' } : { type: 'number' }, 'readOnly'),
     );
     if (!this.hostIsSpl) out.push(prop('HostSide', 'Host side', 'status', { type: 'enum', options: ['A', 'B'] }, 'readOnly'));
     out.push(
@@ -393,8 +416,8 @@ export class XfaDevice {
       DisplayTimeout: v.DisplayTimeout ?? null,
       DisplayColorMode: enumOf(DISPLAY_MODES, v.DisplayColorMode),
       DcIn: wholeVolts(v.DcIn),
-      // a splitter names its inputs 1A, 1B, 2A, 2B (wire inputs 0..3); the name has no side letter after it
-      HostInput: this.hostIsSpl ? SPL_INPUTS[(this.where?.input ?? 0) - 1] ?? null : this.where?.input ?? null,
+      // a splitter names its inputs 1A, 1B, 2A, 2B (wire inputs 0..3) and a fiber link A, B (0, 1); elsewhere the input is its number
+      HostInput: this.where ? hostInputName(this.hostName, this.where.input) : null,
     };
     if (!this.hostIsSpl) out.HostSide = this.where?.side ?? null;
     if (this.hardware) { out.HwOption = String.fromCharCode(this.hardware.option); 
@@ -412,11 +435,17 @@ export class XfaDevice {
   async refresh() {
     if (await this.#hostBusy()) return;
     // a rescan on the host can renumber its antennas: confirm the position by bus id
-    if (this.wasScanning) {
-      this.wasScanning = false;
-      await this.#locate();
-    } else {
-      await this.#confirm();
+    try {
+      if (this.wasScanning) {
+        await this.#locate();
+        this.wasScanning = false;
+      } else {
+        await this.#confirm();
+      }
+    } catch (err) {
+      // the host no longer lists the antenna: it is not shown as connected with its last values
+      this.#setReachable(false);
+      throw err;
     }
     for (const key of ['Name', 'GainMode', 'Gain', 'FilterType', 'TunableFilterFreq', 'FixedFilterFreq', 'Boost', 'Remote',
       'Led', 'DisplayBrightness', 'DisplayTimeout', 'DisplayColorMode', 'DcIn', 'DcOut']) {
@@ -437,12 +466,21 @@ export class XfaDevice {
     return true;
   }
 
+  /** Reports whether the antenna answers: when that changed, and each time it does not. */
+  #setReachable(yes) {
+    if (yes && this.reachable === yes) return;
+    this.reachable = yes;
+    this.report('connection', { connected: yes });
+  }
+
   async #readStatus() {
     this.lastStatusAt = Date.now();
     let s = null;
     try {
       s = decodeStatus(await this.#withAntenna(() => this.host.send(this.where.input, this.where.index, PL_CMD.STATUS, null, { tries: 1 })));
     } catch {}
+    // an antenna that gives no status is not answering
+    this.#setReachable(!!s);
     if (!s) return;
     const st = { AlarmDcIn: s.alarmDcIn, Identify: s.blinking };
     // the LED colour is left as it was while the antenna's display blinks
@@ -472,9 +510,13 @@ export class XfaDevice {
     };
     let key = propertyId, raw, encoded = null;
     switch (propertyId) {
-      case 'Name':
+      case 'Name': {
+        // a name the antenna would not take as it stands is refused, not cut or stripped
+        const problem = nameProblem(value);
+        if (problem) throw bad(problem);
         encoded = encodeName(value);
         break;
+      }
       case 'GainMode':
         raw = pick(GAIN_MODES, value);
         break;
@@ -493,7 +535,7 @@ export class XfaDevice {
         await this.#readGainInfo();
         if (mode !== 2) throw bad('Gain applies only when Gain mode is Normal');
         const g = this.ranges.gain;
-        raw = Math.round(Number(value));
+        raw = Math.round(numberOf(value));
         if (!Number.isFinite(raw) || !g || g.max < g.min) throw bad('gain or device range unavailable');
         raw = Math.max(g.min, Math.min(g.max, raw));
         break;
@@ -502,7 +544,7 @@ export class XfaDevice {
         if (await this.#read('FilterType') !== 0) throw bad('the tunable filter frequency can be set only while the filter type is Tunable');
         // the limits are the tunable filter's range, not the band it passes now
         const t = this.ranges.filters?.tunable;
-        raw = Math.round(Number(value));
+        raw = Math.round(numberOf(value));
         if (!Number.isFinite(raw) || !t || t.max <= t.min) throw bad('frequency or device range unavailable');
         raw = Math.max(t.min, Math.min(t.max, raw));
         break;
@@ -523,11 +565,12 @@ export class XfaDevice {
         raw = value ? 1 : 0;
         break;
       case 'DisplayBrightness':
-        raw = clampValue({ min: 1, max: 10 }, Math.round(Number(value)));
+      case 'DisplayTimeout': {
+        const n = numberOf(value);
+        if (!Number.isFinite(n)) throw bad(`${propertyId} takes a number`);
+        raw = clampValue(propertyId === 'DisplayBrightness' ? { min: 1, max: 10 } : { min: 5, max: 240 }, Math.round(n));
         break;
-      case 'DisplayTimeout':
-        raw = clampValue({ min: 5, max: 240 }, Math.round(Number(value)));
-        break;
+      }
       default:
         if (this.properties().some((p) => p.id === propertyId)) throw bad(`${propertyId} is read-only`);
         throw bad(`unknown property ${propertyId}`);

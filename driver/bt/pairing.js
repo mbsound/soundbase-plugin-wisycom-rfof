@@ -14,6 +14,7 @@
 import { readFileSync, writeFileSync, mkdirSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { ResponseError } from '../link.js';
+import { describeCode } from '../wire/frame.js';
 import { SIGNATURE_CHECK } from './advert.js';
 
 export const GROUP_BLUETOOTH = 6;
@@ -96,25 +97,29 @@ export class PairingStore {
     }
   }
 
+  /** Writes the file. True when it was written; false with no folder, or when the folder cannot be written to. */
   #save() {
-    if (!this.dir) return;
+    if (!this.dir) return false;
     try {
       mkdirSync(this.dir, { recursive: true });
       const path = join(this.dir, FILE);
       writeFileSync(`${path}.tmp`, JSON.stringify({ version: 1, units: Object.fromEntries(this.units) }, null, 2) + '\n', { mode: 0o600 });
       renameSync(`${path}.tmp`, path);
+      return true;
     } catch {
       // the pairing still holds for this run
+      return false;
     }
   }
 
   get(serial) { this.#load(); return this.units.get(serial) ?? null; }
   has(serial) { return this.get(serial) !== null; }
 
+  /** Keeps a unit's pairing. True when it was written to the file, false when it lasts for this run only. */
   set(serial, { pc, hash: value }) {
     this.#load();
     this.units.set(serial, { pc: pc >>> 0, hash: value >>> 0 });
-    this.#save();
+    return this.#save();
   }
 
   delete(serial) {
@@ -126,25 +131,32 @@ export class PairingStore {
 // ---------------------------------------------------------------- the exchange
 
 /**
- * Waits for the first message of this group and command without an error code. `answer` resolves with it, with
- * null after `ms`, or with undefined when the connection is lost; `cancel()` stops waiting.
+ * Waits for the first message of this group and command without an error code (with `refusals`, also for an
+ * acknowledgement that carries one). `answer` resolves with it, with null after `ms`, or with undefined when the
+ * connection is lost or closed; `cancel()` stops waiting.
  */
-function waitFor(link, cmd, ms) {
+function waitFor(link, cmd, ms, refusals = false) {
   let done;
+  const stream = link.socket;
   const answer = new Promise((resolve) => {
     done = (m) => {
       clearTimeout(timer);
       link.off('unsolicited', seen);
       link.off('event', seen);
       link.off('lost', lost);
+      stream?.off?.('close', lost);
       resolve(m);
     };
-    const seen = (m) => { if (m.protocol === 'netv21' && m.group === GROUP_BLUETOOTH && m.cmd === cmd && m.code === 0) done(m); };
+    const seen = (m) => {
+      if (m.protocol === 'netv21' && m.group === GROUP_BLUETOOTH && m.cmd === cmd && (m.code === 0 || (refusals && m.isAck))) done(m);
+    };
     const lost = () => done(undefined);
     const timer = setTimeout(() => done(null), ms);
     link.on('unsolicited', seen);
     link.on('event', seen);
     link.on('lost', lost);
+    // a connection closed from this side is not reported as lost: the stream itself says when it has gone
+    stream?.on?.('close', lost);
   });
   return { answer, cancel: () => done(null) };
 }
@@ -174,22 +186,28 @@ export async function establish(link, { pairing = null, token = null, name = 'th
   }
   const value = Buffer.alloc(4);
   value.writeUInt32LE(connectionValue(pairing, token));
-  const accepted = waitFor(link, BLUETOOTH.CONNECTION, acceptMs);
+  const accepted = waitFor(link, BLUETOOTH.CONNECTION, acceptMs, true);
   let answered;
+  let refusal = null;
   try {
     answered = await link.netv21(0, GROUP_BLUETOOTH, BLUETOOTH.CONNECTION, value);
   } catch (err) {
     accepted.cancel();
-    if (err instanceof ResponseError) {
-      if (err.code === CODE_CLOSED && !first) {
-        throw Object.assign(new Error(`${name} no longer accepts this computer. Connect again and approve the connection on the unit`), { forget: true });
-      }
-      throw new Error(`${name} refused the Bluetooth connection (${err.message.replace(/^.*: /, '')})`);
-    }
-    throw new Error(`${name} did not answer the Bluetooth connection request`);
+    if (!(err instanceof ResponseError)) throw new Error(`${name} did not answer the Bluetooth connection request`);
+    refusal = err.code;
   }
-  // the request can be ended by an acknowledgement to something else: the unit's own answer is then still awaited
-  if (answered !== null) accepted.cancel();
-  else if (!(await accepted.answer)) throw new Error(`${name} did not accept the Bluetooth connection`);
+  if (refusal === null && answered === null) {
+    // the request was ended by an acknowledgement to something else: the unit's own answer is still awaited,
+    // and counts the same whether it accepts or refuses
+    const m = await accepted.answer;
+    if (!m) throw new Error(`${name} did not accept the Bluetooth connection`);
+    if (m.code !== 0) refusal = m.code;
+  } else accepted.cancel();
+  if (refusal !== null) {
+    if (refusal === CODE_CLOSED && !first) {
+      throw Object.assign(new Error(`${name} no longer accepts this computer. Connect again and approve the connection on the unit`), { forget: true });
+    }
+    throw new Error(`${name} refused the Bluetooth connection (${describeCode(refusal)})`);
+  }
   return { pairing, first };
 }

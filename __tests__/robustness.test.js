@@ -7,6 +7,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
+import dgram from 'node:dgram';
 import { MODELS, productId, createMonitoringAdapter } from '../adapter.js';
 
 async function startServer(onData) {
@@ -63,7 +64,8 @@ for (const [what, onData] of [
         assert.ok(took < 20_000, `gave up after ${took} ms`);
         assert.ok(!states.some(([k, v]) => k === 'connection' && v?.connected), 'never reported as connected');
         await adapter.close().catch(() => {});
-        await delay(100);
+        // the unit sees the connection go a moment after the plugin lets it go
+        for (const deadline = Date.now() + 5000; server.open() !== 0 && Date.now() < deadline;) await delay(10);
         assert.equal(server.open(), 0, 'the connection is closed');
       } finally {
         await adapter.close().catch(() => {});
@@ -72,3 +74,29 @@ for (const [what, onData] of [
     });
   }
 }
+
+// A unit that cannot be connected to: its network module is asked whether its data connection is taken. The
+// module answers on a fixed UDP port, so this runs only where that port is free on the loopback address.
+test('a unit whose data connection is held elsewhere says so; one that is merely unreachable does not', async (t) => {
+  const module = dgram.createSocket('udp4');
+  let flag = 'C';
+  module.on('message', (buf, rinfo) => {
+    const c = buf.toString('latin1');
+    if (c.startsWith('X')) module.send(Buffer.from(`A0.36.119.1.2.3/2101/NT*I${flag}/**/Owner/Unit`, 'latin1'), rinfo.port, rinfo.address);
+    if (c.startsWith('U')) module.send(Buffer.from('A192.0.2.90/50000/0/8192', 'latin1'), rinfo.port, rinfo.address);
+  });
+  const bound = await new Promise((r) => { module.once('error', () => r(false)); module.bind(65535, '127.0.0.1', () => r(true)); });
+  if (!bound) { t.skip('UDP port 65535 is in use here'); return; }
+  // a data port nothing listens on
+  const closed = await startServer(null);
+  const port = closed.port;
+  await closed.close();
+  const open = () => createMonitoringAdapter({ id: `net:127.0.0.1:${port}`, product: productId(direct[0]), config: {} }, {}).open();
+  try {
+    await assert.rejects(open(), /127\.0\.0\.1 is controlled by another application at 192\.0\.2\.90/);
+    // any other character in that place: no connection is reported as held
+    for (flag of ['_', 'U', 'O']) await assert.rejects(open(), /cannot connect to 127\.0\.0\.1/);
+  } finally {
+    await new Promise((r) => module.close(r));
+  }
+});

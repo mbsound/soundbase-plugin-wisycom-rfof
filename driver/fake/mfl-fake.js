@@ -9,6 +9,7 @@
 //   unit.card(1).errors = [0x0c]  error codes the card lists (its status says errors are pending while there are any)
 //   unit.state.errors / unit.state.events  the same for the chassis
 //   unit.card(0).bpfModel = 'TBF04'  the model its band-pass board names (default: TBF04 with fixed filters, else TBF02)
+//   unit.card(0).tunBandwidth = 24   what a TBF04 board says its tunable filter's bandwidth is where it is tuned
 //   unit.log                     every request: { dst, cmd, payload }
 //   unit.saves                   bus addresses told to save, in order
 //
@@ -17,7 +18,13 @@
 // forces the long or short form whatever the firmware); `boosterOnRx` is the main board option that gives
 // receiver cards a booster (MFL); `fans` 6 or 7; `fanDataValid` /
 // `powerDataValid` say whether the chassis is in touch with its modules (a
-// module out of touch does not answer).
+// module out of touch does not answer); `password` is the word the unit wants with the Open
+// (default: none, any Open is accepted); `answersVersion: false` is a unit that says nothing when asked
+// for its firmware version.
+//
+// What this stand-in does on its own account, which no description of the units settles: which code it refuses
+// a request with; that its status says errors / events are pending exactly while it holds some; that a read
+// empties the events but not the errors; and that a wrong password is refused at the Open.
 //   await unit.close()
 
 import net from 'node:net';
@@ -34,7 +41,7 @@ function newCard(type, slot, o = {}) {
     name: `${type}${slot + 1}`,
     on: true, mode: 0, gain: 0, gainMode: 0, failsafe: false, booster: false,
     optPwrCorr: false, filter: 0, extFilterAtt: 0, bandPass: type === 'TX',
-    bandPassFreq: 600, bpfMin: 430, bpfMax: 730, bandwidth: 40,
+    bandPassFreq: 600, bpfMin: 430, bpfMax: 730, bandwidth: 40, tunBandwidth: 24,
     gainRange: { nominalMin: -10, nominalMax: 20, realMin: -15, realMax: 25 },
     wavelength: 1310,
     fixedFilters: [], events: [], errors: [],
@@ -47,7 +54,7 @@ export async function startMflFake({
   variant = 'mfl', name = variant.toUpperCase(), slots = ['TX', 'RX', null, null], host = '127.0.0.1', port = 0,
   rxStatusExt, statusExtOmitsCards = false, refuse = {},
   firmware = { major: 1, minor: 20, rc: 255 }, boosterOnRx = false, fans = 7,
-  fanDataValid = true, powerDataValid = true,
+  fanDataValid = true, powerDataValid = true, password = '', answersVersion = true,
 } = {}) {
   const v = VARIANTS[variant];
   const cards = slots.map((t, i) => (t ? newCard(t, i) : null));
@@ -127,9 +134,14 @@ export async function startMflFake({
   function chassis(sock, req) {
     const p = req.payload;
     switch (req.cmd) {
-      case CMD.OPEN: case CMD.CLOSE: return reply(sock, req);
+      case CMD.OPEN:
+        // the Open carries the password as its characters; a unit with one set refuses another word
+        if (password && p.toString('latin1') !== password) return reply(sock, req, Buffer.alloc(0), 7);
+        return reply(sock, req);
+      case CMD.CLOSE: return reply(sock, req);
       case CMD.ID: return reply(sock, req, idReply(name));
       case CMD.APP_VERSION: {
+        if (!answersVersion) return undefined;
         const ver = [firmware.rc, firmware.minor, firmware.major, 0];
         return reply(sock, req, Buffer.from([...ver, ...ver]));
       }
@@ -213,11 +225,15 @@ export async function startMflFake({
         return reply(sock, req, Buffer.concat([Buffer.from([sub]), i16(c.extFilterAtt * 10)]));
       case LINK.BPF_INFO:
         if (!txOnly || !c.bandPass) return reply(sock, req, Buffer.alloc(0), 7);
-        // a TBF04 board answers long: its count of fixed filters and its name follow the tuning range
+        // a TBF04 board answers long: its count of fixed filters and its name (ten characters) follow the tuning range
         return reply(sock, req, Buffer.concat([
           Buffer.from([sub, c.bpfValidated === false ? 0 : 1, 0x02]), u16(c.bandwidth), u16(c.bpfMin), u16(c.bpfMax),
-          ...(bpfModel(c) === 'TBF04' ? [Buffer.from([c.fixedFilters.length]), Buffer.from('TBF04    ', 'latin1')] : []),
+          ...(bpfModel(c) === 'TBF04' ? [Buffer.from([c.fixedFilters.length]), Buffer.from('TBF04'.padEnd(10, ' '), 'latin1')] : []),
         ]));
+      case LINK.TUN_FILTER_BANDWIDTH:
+        // only a board with fixed filters as well is asked how wide its tunable filter is
+        if (!txOnly || !c.bandPass || bpfModel(c) !== 'TBF04') return reply(sock, req, Buffer.alloc(0), 7);
+        return reply(sock, req, Buffer.concat([Buffer.from([sub]), u16(c.tunBandwidth)]));
       case LINK.FIXED_FILTER_INFO: {
         const f = txOnly && c.bandPass ? c.fixedFilters[p[1]] : null;
         if (!f) return reply(sock, req, Buffer.alloc(0), 8);

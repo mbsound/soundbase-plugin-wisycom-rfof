@@ -8,6 +8,8 @@
 //   unit.raise(1)        // an event waits; the next status report says so
 //   unit.sendStatus()    // one status report now
 //   refuse: [201]        // settings whose write is answered with an error
+//   saveCode: 10         // the response code a save of one setting is answered with (saveAllCode: of everything)
+//   plainWrites: true    // a write is acknowledged with nothing in the answer, and raises no event
 //   unit.log             // every request: { dst, group, cmd, payload }
 //   await unit.close()
 //
@@ -17,8 +19,13 @@
 //   const detach = unit.attach({ write(bytes) { ... } });   // what the unit sends goes to write()
 //   unit.receive(sock, bytes)                               // bytes sent to the unit
 //
+// What a real unit puts in the answer to a write, which events it raises after one, and how a tunable filter's
+// range follows its frequency are this stand-in's own: by default it answers a write with the value as stored and
+// raises an event for a changed name, gain, mode, filter or frequency. `plainWrites` is the other way round.
+//
 // With `pairing`, the unit answers the Bluetooth pairing commands (group 6) and, as this stand-in is made,
-// refuses everything else as "closed" until a connection has been accepted:
+// refuses everything else as "closed" until a connection has been accepted (what a real unit checks in the
+// connection command is its own business; this one takes the pairing value combined with its token):
 //   pairing.approve      'auto' (default) answers a pairing request at once; 'manual' waits for unit.approve()
 //   pairing.token        () => the token the unit is advertising now (null: none)
 //   echoToken: false     answers carry token 0 instead of the request's
@@ -72,7 +79,8 @@ function mix(passcode, bit, count) {
 }
 
 export function createBfl1Unit({ model = 'bflt1', name = null, statusEveryMs = 100, statusFlags = 0,
-  filters = FILTERS, config = {}, openCode = 0, refuse = [], state: initial = {}, pairing = null, echoToken = true } = {}) {
+  filters = FILTERS, config = {}, openCode = 0, refuse = [], saveCode = 0, saveAllCode = 0, plainWrites = false,
+  state: initial = {}, pairing = null, echoToken = true } = {}) {
   const transmitter = model === 'bflt1';
   const state = {
     name: transmitter ? 'FIBER TX' : 'FIBER RX', mode: 1, gain: 0, boostOn: false, linkOn: true,
@@ -136,7 +144,7 @@ export function createBfl1Unit({ model = 'bflt1', name = null, statusEveryMs = 1
 
   /** Stores a written value; returns a response code. */
   function store(id, v) {
-    const raise = (code) => { if (!waiting.includes(code)) waiting.push(code); };
+    const raise = (code) => { if (!plainWrites && !waiting.includes(code)) waiting.push(code); };
     switch (id) {
       case 0: {
         const end = v.indexOf(0);
@@ -228,8 +236,16 @@ export function createBfl1Unit({ model = 'bflt1', name = null, statusEveryMs = 1
         setStatus(req.payload[0] !== 0);
         return reply(sock, req);
       }
-      if (req.cmd === 2 && req.payload.length === 2) { state.saved.push(req.payload.readUInt16LE(0)); return reply(sock, req); }
-      if (req.cmd === 3) { state.savedAll += 1; return reply(sock, req); }
+      if (req.cmd === 2 && req.payload.length === 2) {
+        if (saveCode) return reply(sock, req, Buffer.alloc(0), saveCode);
+        state.saved.push(req.payload.readUInt16LE(0));
+        return reply(sock, req);
+      }
+      if (req.cmd === 3) {
+        if (saveAllCode) return reply(sock, req, Buffer.alloc(0), saveAllCode);
+        state.savedAll += 1;
+        return reply(sock, req);
+      }
       return reply(sock, req, Buffer.alloc(0), 6);
     }
     if (req.group === GROUP.DATA_LIST && req.cmd === netv21.DATA_LIST.DATA && req.payload.length >= 4) {
@@ -237,6 +253,7 @@ export function createBfl1Unit({ model = 'bflt1', name = null, statusEveryMs = 1
       if (req.payload.length > 4) {
         const code = refuse.includes(id) ? 16 : store(id, req.payload.subarray(4));
         if (code) return reply(sock, req, Buffer.alloc(0), code);
+        if (plainWrites) return reply(sock, req);
       }
       const v = valueOf(id, index);
       if (!v) return reply(sock, req, Buffer.alloc(0), 8);

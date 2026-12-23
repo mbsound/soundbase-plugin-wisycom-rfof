@@ -77,7 +77,8 @@ test('a simulated antenna is reached through the simulated MATF and can be chang
     const info = await a.open();
     assert.equal(info.identity.model, 'BFA');
     await a.setProperty({ propertyId: 'Gain', value: 12 });
-    await new Promise((r) => setTimeout(r, 50));
+    // the change is reported once the unit has been read back
+    for (const deadline = Date.now() + 5000; states.get('x.wisycom-rfof.unit')?.Gain !== 12 && Date.now() < deadline;) await new Promise((r) => setTimeout(r, 10));
     assert.equal(states.get('x.wisycom-rfof.unit').Gain, 12);
   } finally {
     await a.close();

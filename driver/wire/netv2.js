@@ -10,6 +10,8 @@
 export const PC_ADDRESS = 0xfe;
 export const BROADCAST = 0xff;
 export const MAX_PAYLOAD = 57;
+// a received message of this many bytes or more is not accepted
+export const MAX_RECEIVED = 64;
 
 export const STATUS_ACK = 0x40;
 export const STATUS_EVENT = 0x80;
@@ -65,9 +67,9 @@ export function build({ src = PC_ADDRESS, dst, token, status = 0, cmd, payload =
   return m;
 }
 
-/** Parses one unframed message, or returns null when it is not a valid NETv2 message. */
+/** Parses one unframed message, or returns null when it is not a valid NETv2 message (7 to 63 bytes). */
 export function parse(m) {
-  if (m.length < 7) return null;
+  if (m.length < 7 || m.length >= MAX_RECEIVED) return null;
   const size = m[3];
   if (m.length !== 7 + size) return null;
   if (checksum(m, m.length - 1) !== m[m.length - 1]) return null;

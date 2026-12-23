@@ -74,6 +74,8 @@ export class Link extends EventEmitter {
     this.silent = 0;
     /** Replies accepted as the answer to a request, ever: a unit that never answers keeps this at its start value. */
     this.answered = 0;
+    /** The command set last spoken on this connection ('netv2' or 'netv21'): what arrives is read in it. */
+    this.protocol = null;
     this.decoder = new slip.Decoder((m) => this.#onMessage(m));
   }
 
@@ -173,6 +175,7 @@ export class Link extends EventEmitter {
   /** Sends a NETv21 command without waiting for anything: what the unit answers arrives like any other message it sends by itself. */
   post(dst, group, cmd, payload) {
     if (!this.connected) throw new Error(`not connected to ${this.host}`);
+    this.protocol = 'netv21';
     this.socket.write(slip.encode(netv21.build({ dst, token: this.#nextToken(), group, cmd, payload: payload ?? Buffer.alloc(0) })));
   }
 
@@ -206,6 +209,7 @@ export class Link extends EventEmitter {
     const { req } = job;
     // a resend repeats the same message, token included, so a late answer to the first send still counts
     job.token ??= this.#nextToken();
+    this.protocol = req.protocol;
     if (job.trace) { job.attempt++; traceWire(job, 'send'); }
     const msg = req.protocol === 'netv2'
       ? netv2.build({ dst: req.dst, token: job.token, cmd: req.cmd, payload: req.payload })
@@ -261,7 +265,9 @@ export class Link extends EventEmitter {
 
   #onMessage(raw) {
     const job = this.inFlight;
-    const m = classify(raw, job?.req.protocol ?? 'netv21');
+    // a connection carries one command set: a message is read in the one last spoken on it. Only on a connection
+    // nothing has been sent on yet is it read in whichever of the two it fits.
+    const m = this.protocol === 'netv2' ? netv2.parse(raw) : this.protocol === 'netv21' ? netv21.parse(raw) : classify(raw);
     if (!m) return;
     this.lastRxAt = Date.now();
     this.silent = 0;
@@ -282,18 +288,15 @@ export class Link extends EventEmitter {
       this.emit(m.isEvent ? 'event' : 'unsolicited', m);
       return;
     }
-    // anything a unit sends on its own initiative is an event, whatever its token
-    if (m.isEvent) {
-      this.emit('event', m);
-      return;
-    }
-    // the answer to a request: an acknowledgement, from the unit asked, to the command sent
+    // the answer to a request: an acknowledgement, from the unit asked, to the command sent. This is looked at
+    // first: an acknowledgement that also carries the event mark still answers the request.
     const req = job?.req;
     const answers = job && m.isAck && m.token === job.token && m.protocol === req.protocol && m.cmd === req.cmd
       && (req.protocol !== 'netv21' || m.group === req.group)
       && (req.dst === BROADCAST || m.src === req.dst);
     if (!answers) {
-      this.emit('unsolicited', m);
+      // anything else a unit sends is passed on, as an event when it is marked as one, whatever its token
+      this.emit(m.isEvent ? 'event' : 'unsolicited', m);
       return;
     }
     traceWire(job, 'reply', m);

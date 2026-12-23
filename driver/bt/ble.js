@@ -8,15 +8,21 @@
 //                      readyState, 'data' and 'close' events
 //
 // The worker is started only when it is first needed. A call that is not answered in time means the worker is
-// stuck: it is killed, every open stream closes, and the next use starts a fresh one. A worker that keeps dying
-// straight after it starts (Bluetooth not permitted, or no Bluetooth library for this computer) is left alone
-// for a growing while before it is tried again.
+// stuck: it is killed, every open stream closes, and the next use starts a fresh one. The one exception is a
+// call about a single unit (a write, the keep-alive, a disconnect) while other units are connected: that call
+// alone fails, so only that unit's stream closes and the others stay; a worker that has stopped answering
+// altogether is still found by the regular check and killed. A worker that keeps dying straight after it starts
+// (Bluetooth not permitted, or no Bluetooth library for this computer) is left alone for a growing while before
+// it is tried again.
 
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { fileURLToPath } from 'node:url';
 
 const WORKER = fileURLToPath(new URL('./worker/ble-worker.cjs', import.meta.url));
+
+/** The calls that concern one unit only. */
+const UNIT_CALLS = new Set(['write', 'keepAlive', 'disconnect']);
 
 /** How the adapter states read in a message. */
 const STATE_TEXT = {
@@ -208,15 +214,24 @@ export class BleManager extends EventEmitter {
     }
   }
 
-  /** One request to the worker. A worker that does not answer in time is killed. */
+  /**
+   * One request to the worker. A worker that does not answer in time is killed, unless the call is about one
+   * unit and other units are connected: then this call fails by itself.
+   */
   call(op, args = {}, timeoutMs = this.callTimeoutMs) {
     return new Promise((resolve, reject) => {
       const child = this.child;
       if (!child) { reject(new Error(this.problem ?? 'the Bluetooth helper is not running')); return; }
       const id = this.nextId++;
       const timer = setTimeout(() => {
+        if (this.child !== child) return;
+        if (UNIT_CALLS.has(op) && [...this.streams.keys()].some((p) => p !== args.peripheral)) {
+          // the other units are left alone: only this call fails
+          if (this.pending.delete(id)) reject(new Error('the Bluetooth helper did not answer for this unit'));
+          return;
+        }
         // stuck: the exit that follows fails this call and every other
-        if (this.child === child) child.kill('SIGKILL');
+        child.kill('SIGKILL');
       }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
       child.stdin.write(JSON.stringify({ id, op, ...args }) + '\n', (err) => {

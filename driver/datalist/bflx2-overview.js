@@ -52,7 +52,8 @@ export class Bflx2Overview {
       o[`boostShown${n}`] = c?.boostShown === true;
       o[`boost${n}`] = c?.boost ?? null;
     }
-    o.anyErrors = Object.values(this.cards).some((c) => c.err === true);
+    // an error held by a channel, or by the unit itself
+    o.anyErrors = Object.values(this.cards).some((c) => c.err === true) || this.dev.status?.unit?.errorsPending === true;
     return o;
   }
 

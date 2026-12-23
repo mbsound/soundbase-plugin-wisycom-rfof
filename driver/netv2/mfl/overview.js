@@ -64,6 +64,12 @@ export class MflOverview {
       const channels = {};
       for (const [n, s] of Object.entries(value.channels)) {
         if (s && typeof s === 'object' && 'hasErrors' in s) this.cardErrors[n] = s.hasErrors === true;
+        // a slot that no longer holds a receive card has no optical reading, and an empty one no level either
+        if (s && typeof s === 'object' && 'cardType' in s && s.cardType !== 'RX') {
+          delete this.optical[n];
+          delete this.optTexts[n];
+          if (s.cardType === 'Empty') delete this.levels[n];
+        }
         // each card's channel says that it is a card, so the overview's bars and cells stay off it
         channels[Number(n) + 1] = s && typeof s === 'object' ? { optText: this.optTexts[n] ?? null, ...s, card: 'module', bars: 'module' } : s;
       }
@@ -95,13 +101,19 @@ export class MflOverview {
     this.out(key, value?.channels ? { ...value, channels: shift(value.channels) } : value);
   }
 
-  /** The card driver's settings, each on its card's channel; a setting every card has is listed once per card. */
+  /**
+   * The card driver's settings, each on its card's channel; a setting every card has is listed once per card.
+   * Where a card has its own form of a setting (its own gain limits, its own list of filters), that form is
+   * the only one listed for its channel.
+   */
   properties() {
+    const all = this.dev.properties();
+    const own = new Set(all.filter((p) => p.scope === 'channel' && p.channelIndex !== undefined).map((p) => `${p.id}/${p.channelIndex}`));
     const out = [];
-    for (const p of this.dev.properties()) {
+    for (const p of all) {
       if (p.scope !== 'channel') { out.push(p); continue; }
       if (p.channelIndex !== undefined) { out.push({ ...p, channelIndex: p.channelIndex + 1 }); continue; }
-      for (let n = 1; n <= SLOTS; n++) out.push({ ...p, channelIndex: n + 1 });
+      for (let n = 1; n <= SLOTS; n++) if (!own.has(`${p.id}/${n}`)) out.push({ ...p, channelIndex: n + 1 });
     }
     return out;
   }

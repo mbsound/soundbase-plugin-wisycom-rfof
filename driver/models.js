@@ -56,12 +56,15 @@ export const productId = (m) => `plugin:${PLUGIN_ID}/${m.id}`;
 export const channelCountOf = (m) => m.traits?.channelCount ?? (Array.isArray(m.channels) ? m.channels.length : m.channels ?? 0);
 
 const byIdName = new Map();
-for (const m of MODELS) for (const n of m.ids) byIdName.set(n.toUpperCase(), m);
+for (const m of MODELS) for (const n of m.ids) byIdName.set(n, m);
 
-/** The model a unit's ID reply names, or null. */
+/**
+ * The model a unit's ID reply names, or null. The name has to be one of a model's `ids` exactly, letter case
+ * included; any other name that starts with MFL is an MFL.
+ */
 export function modelFromIdName(name) {
-  const n = String(name || '').trim().toUpperCase();
-  return byIdName.get(n) ?? null;
+  const n = String(name ?? '');
+  return byIdName.get(n) ?? (n.startsWith('MFL') ? MODELS.find((m) => m.id === 'mfl') ?? null : null);
 }
 
 export const modelById = (id) => MODELS.find((m) => m.id === id) ?? null;
@@ -69,9 +72,9 @@ export const modelByProduct = (product) => MODELS.find((m) => productId(m) === p
 
 // What a unit's network module calls its product (in the reply to a discovery request), and the model that is.
 // A unit is taken up only when its product is one of these: other units belong to other software.
-const NET_PRODUCTS = { 'MFL': 'mfl', 'MFLC': 'mflc', 'MATF': 'matf', 'BFLX2': 'bflx2', 'BFLT2': 'bflx2', 'BFLR2': 'bflx2',
+const NET_PRODUCTS = { 'MFL': 'mfl', 'MFLC': 'mflc', 'MATF': 'matf', 'BFLx2': 'bflx2', 'BFLT2': 'bflx2', 'BFLR2': 'bflx2',
   // a PFL portable box announces its own name: it is taken up as a BFLx2
-  'PFL-X': 'bflx2', 'PFL-T': 'bflx2', 'PFL-R': 'bflx2' };
+  'PFL-x': 'bflx2', 'PFL-T': 'bflx2', 'PFL-R': 'bflx2' };
 
-/** The model a network module's product name stands for, or null when it is not one of this plugin's. */
-export const netModelFor = (product) => MODELS.find((m) => m.id === NET_PRODUCTS[String(product ?? '').trim().toUpperCase()]) ?? null;
+/** The model a network module's product name stands for (the exact name, letter case included), or null when it is not one of this plugin's. */
+export const netModelFor = (product) => MODELS.find((m) => m.id === NET_PRODUCTS[String(product ?? '')]) ?? null;

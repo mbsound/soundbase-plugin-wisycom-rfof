@@ -1,6 +1,6 @@
 {
   "name": "soundbase-plugin-wisycom-rfof",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Wisycom RF over fiber units (MFL, MFLC, BFLx2, MATF and the powered antennas on them) as SoundBase devices.",
   "license": "MIT",
   "type": "module",
@@ -20,8 +20,8 @@
     "sync-products": "node scripts/sync-products.mjs"
   },
   "dependencies": {
-    "@soundbase/plugin-contract": "^0.14.0",
-    "@soundbase/plugin-shell": "^0.14.0",
+    "@soundbase/plugin-contract": "^0.15.0",
+    "@soundbase/plugin-shell": "^0.15.0",
     "@stoprocent/noble": "2.8.0"
   },
   "soundbase": {

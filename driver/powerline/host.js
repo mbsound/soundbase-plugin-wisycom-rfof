@@ -11,19 +11,21 @@
 //                 sub byte. The device list comes from antenna command 0x5D,
 //                 sub 0x0A (counts per input) and 0x0B [input, index].
 //
-// Before its first power-line command a host is opened, asked for its power-line
-// timeout (how long it waits for a device before answering) and, on the splitters
-// and the MAT244/288, set to 500 ms. The reply timeout follows from it. A MATF
-// is told which device is about to be spoken to (cmd 8) and when that ends
-// (cmd 9). While a host scans its inputs it is left alone.
+// Before its first power-line command a host is opened (unless the device that owns
+// the connection has opened it already), asked for its power-line timeout (how long
+// it waits for a device before answering) and, on the splitters and the MAT244/288,
+// set to 500 ms. The reply timeout follows from it. A MATF is not asked for a
+// timeout; it is told which device is about to be spoken to (cmd 8) and when that
+// ends (cmd 9). While a host scans its inputs it is left alone.
 //
 // Inputs and indexes are 0-based on the wire and 1-based in this module's output.
 // A device keeps its bus id across rescans; its index on an input may change.
+// The type byte of a list entry only says that the entry is a powered antenna
+// (1, 2 or 3); which model it is comes from the antenna's own ID reply.
 
 import { GROUP, SYSTEM } from '../wire/netv21.js';
 import { CMD as NETV2_CMD } from '../wire/netv2.js';
-import { describeCode } from '../wire/frame.js';
-import { sessionOpened, DEFAULT_SESSION_PASSWORD, firmwareVersionOf } from '../identify.js';
+import { sessionOpened, DEFAULT_SESSION_PASSWORD, firmwareVersionOf, parseId } from '../identify.js';
 
 export const PL_CMD = Object.freeze({
   OPEN: 0, CLOSE: 1, ID: 2, SERIAL: 3, WHO: 4, APP_VERSION: 5, BOOT_VERSION: 6, STATUS: 7, EVENTS: 8, ERRORS: 9,
@@ -52,6 +54,7 @@ export function hostProtocolFor(idName) {
 /**
  * What a host needs around its power-line commands, from its ID name or model id:
  *   beginEnd      each device's traffic is bracketed with cmd 8 / cmd 9 (MATF)
+ *   readTimeout   the host is asked for its power-line timeout (every host but the MATF)
  *   setTimeout    the power-line timeout is set to 500 ms (splitters, MAT244/288)
  *   needsConfig   antennas are powered only by the transmitting kind (fiber links)
  */
@@ -59,6 +62,7 @@ export function hostTraits(name) {
   const n = String(name ?? '').trim().toUpperCase();
   return {
     beginEnd: /^MATF/.test(n),
+    readTimeout: /^(SPL|BFL|MRK16|MAT(288|244))/.test(n),
     setTimeout: /^(SPL|MAT(288|244))/.test(n),
     needsConfig: /^BFL/.test(n),
   };
@@ -69,8 +73,43 @@ const MIN_REPLY_TIMEOUT_MS = 1500;
 /** The reply timeout for a power-line command on a host whose own timeout is t ms. */
 export const replyTimeoutFor = (t) => Math.max(3 * ((Number(t) || 0) + 150), MIN_REPLY_TIMEOUT_MS);
 
-/** Device type byte -> model id. */
-export const PL_TYPES = Object.freeze({ 1: 'bfa', 2: 'lfa', 3: 'adfa' });
+/** Whether a list entry's type byte marks a powered antenna. Which model it is, the antenna's ID says. */
+export const isAntennaType = (type) => type >= 1 && type <= 3;
+
+const SPL_INPUT_NAMES = ['1A', '1B', '2A', '2B'];
+const BFL_INPUT_NAMES = ['A', 'B'];
+
+/**
+ * What a host calls its input (1-based), from the host's ID name or model id: a splitter's are 1A, 1B, 2A, 2B and
+ * a fiber link's A and B; elsewhere an input is its number. Null when the host has no such input.
+ */
+export function hostInputName(hostName, input) {
+  const n = String(hostName ?? '').trim().toUpperCase();
+  if (/^SPL/.test(n)) return SPL_INPUT_NAMES[input - 1] ?? null;
+  if (/^BFL/.test(n)) return BFL_INPUT_NAMES[input - 1] ?? null;
+  return Number.isInteger(input) ? input : null;
+}
+
+/** What a power-line device's response code means. */
+const PL_RESPONSES = Object.freeze({
+  1: 'net error',
+  2: 'net busy',
+  3: 'invalid message size',
+  4: 'invalid payload message size',
+  5: 'invalid checksum',
+  6: 'unknown command',
+  7: 'command not supported',
+  8: 'invalid parameter',
+  9: 'communication closed',
+  10: 'error executing command',
+  11: 'device busy',
+  12: 'device not present (address error)',
+  13: 'communication timeout',
+  14: 'command execution not allowed',
+  15: 'communication closed',
+  16: 'parameter locked',
+});
+export const describePlCode = (code) => PL_RESPONSES[code] ?? 'unknown error';
 
 const NETV2_NET = 0x11;
 const NETV2_NET_TIMEOUT = 5;
@@ -90,13 +129,13 @@ function decodeInfo(b, at) {
     index: b[at + 1],
     side: b[at + 2] === 0 ? 'A' : 'B',
     type: b[at + 3],
-    model: PL_TYPES[b[at + 3]] ?? null,
     busId: b.readUInt32LE(at + 4),
   };
 }
 
-// What is known about each host connection, shared by every device behind it.
-const prepared = new WeakMap(); // link -> { ready: Promise, named, opened, supported, timeoutMs, scanning, scanAt }
+// What is known about each host connection, shared by every device behind it. It holds for one connection only:
+// after a reconnect the host is opened and prepared again.
+const prepared = new WeakMap(); // link -> { socket, ready: Promise, named, opened, supported, timeoutMs, scanning, scanAt, begun }
 const SCAN_STATE_MAX_AGE_MS = 1000;
 // first MAT244/288 application version that lists antennas and reports a scan state: [major, minor, release candidate]
 const MAT_ANTENNAS_FROM = [1, 9, 0];
@@ -115,19 +154,27 @@ export class PowerLineHost {
    * @param {'netv21'|'netv2'} [o.protocol]
    * @param {number} [o.dst]  the host's processor address
    * @param {string} [o.name]  the host's ID name or model id (see hostTraits)
+   * @param {string} [o.password]  the host's unit password, for a host this object opens itself
+   * @param {boolean} [o.sessionOpen]  the host's session was opened over the present connection by the device
+   *   that owns this object, before this object was made: it is not opened again
    */
-  constructor(link, { protocol = 'netv21', dst = 0, name = '' } = {}) {
+  constructor(link, { protocol = 'netv21', dst = 0, name = '', password = '', sessionOpen = false } = {}) {
     this.link = link;
     this.protocol = protocol;
     this.dst = dst;
     this.name = String(name ?? '').toLowerCase();
     this.traits = hostTraits(name);
+    this.password = typeof password === 'string' ? password : '';
+    this.sessionOpen = sessionOpen === true;
+    if (this.sessionOpen) this.#state.opened = true;
   }
 
   get #state() {
     let s = prepared.get(this.link);
-    if (!s) {
-      s = { ready: null, named: false, opened: false, supported: true, antennas: true, timeoutMs: MIN_REPLY_TIMEOUT_MS, scanning: false, scanAt: 0 };
+    // what was learned over a connection that has since been replaced is dropped
+    if (!s || s.socket !== this.link.socket) {
+      s = { socket: this.link.socket, ready: null, named: false, opened: false, supported: true, antennas: true,
+        timeoutMs: MIN_REPLY_TIMEOUT_MS, scanning: false, scanAt: 0, begun: new Map() };
       prepared.set(this.link, s);
     }
     return s;
@@ -145,15 +192,19 @@ export class PowerLineHost {
   /**
    * Once per connection, before the first power-line command: opens the host, checks
    * that it powers antennas at all, and reads (and where needed sets) its power-line
-   * timeout. Resolves whether the host takes power-line commands.
+   * timeout. Resolves whether the host takes power-line commands; rejects when the host could not be prepared
+   * (its session did not open, or it did not say what it is set up as). A failed preparation is tried again by
+   * the next command.
    */
   prepare() {
     const s = this.#state;
     // a host first used without its name is prepared again once the name says it needs more
-    const named = this.traits.beginEnd || this.traits.setTimeout || this.traits.needsConfig;
+    const named = this.traits.beginEnd || this.traits.readTimeout || this.traits.setTimeout || this.traits.needsConfig;
     if (!s.ready || (named && !s.named)) {
       s.named ||= named;
-      s.ready = (s.ready ?? Promise.resolve()).then(() => this.#prepare(s)).catch(() => {});
+      const run = (s.ready ?? Promise.resolve()).catch(() => {}).then(() => this.#prepare(s));
+      s.ready = run;
+      run.catch(() => { if (s.ready === run) s.ready = null; });
     }
     return s.ready.then(() => s.supported);
   }
@@ -182,24 +233,27 @@ export class PowerLineHost {
     }
     if (this.traits.needsConfig) {
       // configuration: [layout, size, kind, channels...]; kind 1 transmits (and powers antennas), 2 receives
-      let kind = null;
+      let c = null;
       try {
-        const c = await this.link.netv21(this.dst, GROUP.SYSTEM, SYSTEM.CONFIG, null, { timeoutMs: 800, tries: 2 });
-        if (c.length >= 3 && c[0] === 1) kind = c[2];
+        c = await this.link.netv21(this.dst, GROUP.SYSTEM, SYSTEM.CONFIG, null, { timeoutMs: 800, tries: 2 });
       } catch {}
-      s.supported = kind === 1;
+      // a host that did not answer is asked again by the next command, not written off
+      if (!c) throw new Error(`${this.name || 'the host'} did not report its configuration`);
+      s.supported = c.length >= 3 && c[0] === 1 && c[2] === 1;
       if (!s.supported) return;
     }
     let t = null;
-    try {
-      if (this.protocol === 'netv2') {
-        const r = await this.link.netv2(this.dst, NETV2_NET, Buffer.from([NETV2_NET_TIMEOUT]), quick);
-        if (r.length >= 3) t = r.readUInt16LE(1);
-      } else {
-        const r = await this.#plm(PLM.TIMEOUT, null, quick);
-        if (r.length >= 2) t = r.readUInt16LE(0);
-      }
-    } catch {}
+    if (this.traits.readTimeout) {
+      try {
+        if (this.protocol === 'netv2') {
+          const r = await this.link.netv2(this.dst, NETV2_NET, Buffer.from([NETV2_NET_TIMEOUT]), quick);
+          if (r.length >= 3) t = r.readUInt16LE(1);
+        } else {
+          const r = await this.#plm(PLM.TIMEOUT, null, quick);
+          if (r.length >= 2) t = r.readUInt16LE(0);
+        }
+      } catch {}
+    }
     if (this.traits.setTimeout) {
       const v = Buffer.alloc(2);
       v.writeUInt16LE(HOST_TIMEOUT_MS);
@@ -245,19 +299,19 @@ export class PowerLineHost {
     if (this.protocol !== 'netv21') throw new Error('this host starts its scan from its own settings');
     await this.#plm(PLM.DISCOVERY_MODE, Buffer.from([boostedOnly ? 0 : 1]));
     await this.#plm(PLM.DISCOVERY, Buffer.from([1, input & 0xff])); // 255: all inputs, else one input (0-based)
-    const s = prepared.get(this.link);
-    if (s) { s.scanning = true; s.scanAt = Date.now(); }
+    const s = this.#state;
+    s.scanning = true; s.scanAt = Date.now();
   }
 
   /** Stops a running scan. */
   async stopScan() {
     if (this.protocol !== 'netv21') throw new Error('this host stops its scan from its own settings');
     await this.#plm(PLM.DISCOVERY, Buffer.from([0]));
-    const s = prepared.get(this.link);
-    if (s) { s.scanning = false; s.scanAt = Date.now(); }
+    const s = this.#state;
+    s.scanning = false; s.scanAt = Date.now();
   }
 
-  /** Every PL device the host knows about, in input order; none when the host powers no antennas. */
+  /** Every powered antenna the host knows about, in input order; none when the host powers no antennas. */
   async list({ timeoutMs = 800 } = {}) {
     if (!await this.prepare()) return [];
     if (this.protocol === 'netv2' && !this.#state.antennas) return [];
@@ -269,7 +323,7 @@ export class PowerLineHost {
         for (let k = 0; k < counts[i + 1]; k++) {
           const b = await this.link.netv2(this.dst, NETV2_ANTENNA, Buffer.from([NETV2_DEVICE_INFO, i, k]), opts);
           const d = decodeInfo(b, 1);
-          if (d) out.push(d);
+          if (d && isAntennaType(d.type)) out.push(d);
         }
       }
       return out;
@@ -279,7 +333,7 @@ export class PowerLineHost {
       for (let k = 0; k < counts[i]; k++) {
         const b = await this.#plm(PLM.DEVICE_INFO, Buffer.from([i, k]), opts);
         const d = decodeInfo(b, 0);
-        if (d) out.push(d);
+        if (d && isAntennaType(d.type)) out.push(d);
       }
     }
     return out;
@@ -313,17 +367,43 @@ export class PowerLineHost {
     return same.length === 1 ? same[0] : null;
   }
 
-  /** Tells a host that brackets device traffic that (input, index) is about to be spoken to. */
+  /**
+   * Tells a host that brackets device traffic that (input, index) is about to be spoken to. The bracket is counted
+   * for each device: a second begin for a device that is already being spoken to sends nothing.
+   */
   async begin(input, index) {
     if (!this.traits.beginEnd || this.protocol !== 'netv21') return;
     await this.prepare();
+    const s = this.#state, key = `${input}.${index}`;
+    const held = s.begun.get(key) ?? 0;
+    s.begun.set(key, held + 1);
+    if (held > 0) return;
     try { await this.#plm(PLM.COMMUNICATION_BEGIN, Buffer.from([input - 1, index]), { timeoutMs: 800, tries: 1 }); } catch {}
   }
 
-  /** The counterpart of begin, after the device was closed. */
+  /** The counterpart of begin, after the device was closed: sent when the last begin for the device is given back. */
   async end(input, index) {
     if (!this.traits.beginEnd || this.protocol !== 'netv21') return;
+    const s = this.#state, key = `${input}.${index}`;
+    const held = s.begun.get(key) ?? 0;
+    if (held > 1) { s.begun.set(key, held - 1); return; }
+    s.begun.delete(key);
     try { await this.#plm(PLM.COMMUNICATION_END, Buffer.from([input - 1, index]), { timeoutMs: 800, tries: 1 }); } catch {}
+  }
+
+  /**
+   * Asks the device at (input, index) what it is: { name, option, hwClass, hwRev }, or null when it gives no
+   * usable answer. On a host that brackets device traffic the question is bracketed too.
+   */
+  async identify(input, index) {
+    await this.begin(input, index);
+    try {
+      return parseId(await this.send(input, index, PL_CMD.ID, null, { tries: 1 }));
+    } catch {
+      return null;
+    } finally {
+      await this.end(input, index);
+    }
   }
 
   /**
@@ -345,7 +425,7 @@ export class PowerLineHost {
     if (!reply || reply.length < 4) throw new Error('short power-line reply');
     if (!reply.subarray(0, 3).equals(body.subarray(0, 3))) throw new Error('unexpected power-line reply target or command');
     const code = reply[3] & 0x3f;
-    if (code !== 0) throw Object.assign(new Error(`power-line device: ${describeCode(code)}`), { code });
+    if (code !== 0) throw Object.assign(new Error(`power-line device: ${describePlCode(code)}`), { code });
     return reply.subarray(4);
   }
 }
